@@ -10,7 +10,7 @@ import threading
 import urllib.parse
 
 from bili2vrc import config
-from bili2vrc.constants import clamp_playback_speed
+from bili2vrc.constants import BILIBILI_CDN_ATTEMPTS, clamp_playback_speed
 from bili2vrc.download.cookies import get_cookie_args
 from bili2vrc.download.ytdlp import get_aria2c_cmd, get_ytdlp_js_args, should_use_aria2c
 from bili2vrc.encoding import hwaccel
@@ -116,6 +116,9 @@ def run_process(
         else:
             emit("download", "開始下載...")
 
+        is_bilibili = detect_platform(url) == "bilibili"
+        # A rejected Bilibili host keeps failing on the same URL. Fail that
+        # attempt quickly, then extract again so the next host can be used.
         dl_cmd = [
             "yt-dlp",
             "-f", f"{format_id}+bestaudio[ext=m4a]/bestaudio",
@@ -123,8 +126,8 @@ def run_process(
             "--no-playlist",
             "--newline",
             *get_ytdlp_js_args(),
-            "--retries", "15",
-            "--fragment-retries", "15",
+            "--retries", "1" if is_bilibili else "15",
+            "--fragment-retries", "1" if is_bilibili else "15",
             "--retry-sleep", "3",
             "--fixup", "force",
             *cookie_args,
@@ -132,7 +135,7 @@ def run_process(
             url,
         ]
 
-        if use_aria2:
+        if use_aria2 and not is_bilibili:
             aria2c_exe = get_aria2c_cmd()
             dl_cmd += [
                 "--external-downloader", aria2c_exe,
@@ -141,78 +144,102 @@ def run_process(
                 " --max-connection-per-server=16"
                 " --retry-wait=3 --max-tries=15",
             ]
+        elif is_bilibili:
+            # Backup CDN (*.bilivideo.com) answers HTTP 567 without Range.
+            dl_cmd += ["--add-headers", "Range:bytes=0-", "--concurrent-fragments", "1"]
         else:
-            # Bilibili's CDN answers HTTP 567 when several fragments are fetched at once.
-            fragment_count = "1" if detect_platform(url) == "bilibili" else "4"
-            dl_cmd += ["--concurrent-fragments", fragment_count]
+            dl_cmd += ["--concurrent-fragments", "4"]
 
-        proc = subprocess.Popen(
-            dl_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        register_proc(proc)
-
+        cdn_attempts = BILIBILI_CDN_ATTEMPTS if is_bilibili else 1
         last_problem = ""
-        for line in proc.stdout:
+        for attempt in range(1, cdn_attempts + 1):
             if cancelled():
-                proc.terminate()
                 emit_error("已取消")
                 return
-            line = line.strip()
-            if not line:
-                continue
-            logger.info("yt-dlp: %s", line)
+            if attempt > 1:
+                emit(
+                    "download",
+                    f"B 站 CDN 拒絕，重新取得位址（{attempt}/{cdn_attempts}）...",
+                )
+            for name in os.listdir(config.TEMP_DIR):
+                if not name.startswith(video_id):
+                    continue
+                try:
+                    os.remove(os.path.join(config.TEMP_DIR, name))
+                except OSError:
+                    pass
 
-            if "[download]" in line and "%" in line:
-                match = re.search(r"([\d.]+)%\s+of\s+([\d.]+\w+)\s+at\s+([\d.]+\w+/s)", line)
-                if match:
-                    pct, total, speed = match.group(1), match.group(2), match.group(3)
-                    event_queue.put({
-                        "type": "status",
-                        "step": "download",
-                        "message": f"下載中  {pct}%  |  {total}  @  {speed}",
-                    })
-                else:
-                    match2 = re.search(r"([\d.]+)%", line)
-                    if match2:
+            proc = subprocess.Popen(
+                dl_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            register_proc(proc)
+
+            last_problem = ""
+            for line in proc.stdout:
+                if cancelled():
+                    proc.terminate()
+                    emit_error("已取消")
+                    return
+                line = line.strip()
+                if not line:
+                    continue
+                logger.info("yt-dlp: %s", line)
+
+                if "[download]" in line and "%" in line:
+                    match = re.search(r"([\d.]+)%\s+of\s+([\d.]+\w+)\s+at\s+([\d.]+\w+/s)", line)
+                    if match:
+                        pct, total, speed = match.group(1), match.group(2), match.group(3)
                         event_queue.put({
                             "type": "status",
                             "step": "download",
-                            "message": f"下載中  {match2.group(1)}%",
+                            "message": f"下載中  {pct}%  |  {total}  @  {speed}",
                         })
-            elif "[Merger]" in line or "Merging formats" in line:
-                emit("merge", "合併音訊與影像...")
-            elif "has already been downloaded" in line:
-                emit("download", "找到暫存檔，略過下載")
-            elif "[ffmpeg]" in line:
-                emit("merge", "後製處理 (ffmpeg)...")
-            elif (
-                line.startswith("[")
-                or "ERROR" in line
-                or "WARNING" in line
-                or "Retry" in line
-            ):
-                if "ERROR" in line or "WARNING" in line:
-                    last_problem = line
-                event_queue.put({
-                    "type": "status",
-                    "step": "download",
-                    "message": line[:300],
-                })
+                    else:
+                        match2 = re.search(r"([\d.]+)%", line)
+                        if match2:
+                            event_queue.put({
+                                "type": "status",
+                                "step": "download",
+                                "message": f"下載中  {match2.group(1)}%",
+                            })
+                elif "[Merger]" in line or "Merging formats" in line:
+                    emit("merge", "合併音訊與影像...")
+                elif "has already been downloaded" in line:
+                    emit("download", "找到暫存檔，略過下載")
+                elif "[ffmpeg]" in line:
+                    emit("merge", "後製處理 (ffmpeg)...")
+                elif (
+                    line.startswith("[")
+                    or "ERROR" in line
+                    or "WARNING" in line
+                    or "Retry" in line
+                ):
+                    if "ERROR" in line or "WARNING" in line:
+                        last_problem = line
+                    event_queue.put({
+                        "type": "status",
+                        "step": "download",
+                        "message": line[:300],
+                    })
 
-        proc.wait()
-        if cancelled():
-            emit_error("已取消")
-            return
-        if proc.returncode != 0:
+            proc.wait()
+            if cancelled():
+                emit_error("已取消")
+                return
+            if proc.returncode == 0 and os.path.isfile(output_path):
+                break
+            cdn_rejected = "403" in last_problem or "567" in last_problem
             logger.error(
-                "download failed: exit=%s video_id=%s detail=%s",
-                proc.returncode, video_id, last_problem,
+                "download failed: exit=%s video_id=%s attempt=%s/%s detail=%s",
+                proc.returncode, video_id, attempt, cdn_attempts, last_problem,
             )
+            if is_bilibili and cdn_rejected and attempt < cdn_attempts:
+                continue
             if last_problem:
                 emit_error(f"yt-dlp 下載失敗：{last_problem[:300]}")
             else:
