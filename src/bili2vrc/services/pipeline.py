@@ -142,7 +142,9 @@ def run_process(
                 " --retry-wait=3 --max-tries=15",
             ]
         else:
-            dl_cmd += ["--concurrent-fragments", "4"]
+            # Bilibili's CDN answers HTTP 567 when several fragments are fetched at once.
+            fragment_count = "1" if detect_platform(url) == "bilibili" else "4"
+            dl_cmd += ["--concurrent-fragments", fragment_count]
 
         proc = subprocess.Popen(
             dl_cmd,
