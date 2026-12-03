@@ -1,5 +1,6 @@
 """Download → transcode → R2 upload pipeline (runs in background thread)."""
 
+import concurrent.futures
 import logging
 import os
 import queue
@@ -7,10 +8,20 @@ import re
 import shutil
 import subprocess
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from bili2vrc import config
-from bili2vrc.constants import BILIBILI_CDN_ATTEMPTS, clamp_playback_speed
+from bili2vrc.constants import (
+    BILIBILI_ARIA2_CONNECTIONS,
+    BILIBILI_CDN_ATTEMPTS,
+    BILIBILI_MAINLAND_HOSTS,
+    BILIBILI_OVERSEAS_HOSTS,
+    BILIBILI_RANGE_CHUNK_TIMEOUT,
+    BILIBILI_RANGE_PROBE_TIMEOUT,
+    clamp_playback_speed,
+)
 from bili2vrc.download.cookies import get_cookie_args
 from bili2vrc.download.ytdlp import get_aria2c_cmd, get_ytdlp_js_args, should_use_aria2c
 from bili2vrc.encoding import hwaccel
@@ -56,6 +67,8 @@ def run_process(
     """在子執行緒中執行；用 event_queue 回傳進度事件"""
 
     output_path = None
+    video_piece = None
+    audio_piece = None
     caption_dir = None
     register_proc = process_controller.register_proc
 
@@ -106,71 +119,35 @@ def run_process(
         output_path = os.path.join(config.TEMP_DIR, f"{video_id}.mp4")
         logger.info("video_id=%s output=%s", video_id, output_path)
 
-        if os.path.isfile(output_path):
-            os.remove(output_path)
-
-        use_aria2 = should_use_aria2c(url)
-        logger.info("download: aria2c=%s platform=%s format_id=%s", use_aria2, detect_platform(url), format_id)
-        if use_aria2:
-            emit("download", "偵測到 aria2c，啟用 16 執行緒加速下載...")
-        else:
-            emit("download", "開始下載...")
-
-        is_bilibili = detect_platform(url) == "bilibili"
-        # A rejected Bilibili host keeps failing on the same URL. Fail that
-        # attempt quickly, then extract again so the next host can be used.
-        dl_cmd = [
-            "yt-dlp",
-            "-f", f"{format_id}+bestaudio[ext=m4a]/bestaudio",
-            "--merge-output-format", "mp4",
-            "--no-playlist",
-            "--newline",
-            *get_ytdlp_js_args(),
-            "--retries", "1" if is_bilibili else "15",
-            "--fragment-retries", "1" if is_bilibili else "15",
-            "--retry-sleep", "3",
-            "--fixup", "force",
-            *cookie_args,
-            "-o", output_path,
-            url,
-        ]
-
-        if use_aria2 and not is_bilibili:
-            aria2c_exe = get_aria2c_cmd()
-            dl_cmd += [
-                "--external-downloader", aria2c_exe,
-                "--external-downloader-args",
-                "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M"
-                " --max-connection-per-server=16"
-                " --retry-wait=3 --max-tries=15",
-            ]
-        elif is_bilibili:
-            # Backup CDN (*.bilivideo.com) answers HTTP 567 without Range.
-            dl_cmd += ["--add-headers", "Range:bytes=0-", "--concurrent-fragments", "1"]
-        else:
-            dl_cmd += ["--concurrent-fragments", "4"]
-
-        cdn_attempts = BILIBILI_CDN_ATTEMPTS if is_bilibili else 1
-        last_problem = ""
-        for attempt in range(1, cdn_attempts + 1):
-            if cancelled():
-                emit_error("已取消")
-                return
-            if attempt > 1:
-                emit(
-                    "download",
-                    f"B 站 CDN 拒絕，重新取得位址（{attempt}/{cdn_attempts}）...",
-                )
+        def remove_download_leftovers(keep_finished: bool) -> None:
             for name in os.listdir(config.TEMP_DIR):
                 if not name.startswith(video_id):
                     continue
+                fragment_path = os.path.join(config.TEMP_DIR, name)
+                if name.endswith(".aria2"):
+                    try:
+                        os.remove(fragment_path[: -len(".aria2")])
+                    except OSError:
+                        pass
+                incomplete = (
+                    name == os.path.basename(output_path)
+                    or name.endswith((".part", ".ytdl", ".tmp", ".aria2"))
+                    or os.path.isfile(fragment_path + ".aria2")
+                )
+                if keep_finished and not incomplete:
+                    try:
+                        if os.path.getsize(fragment_path) > 0:
+                            continue
+                    except OSError:
+                        pass
                 try:
-                    os.remove(os.path.join(config.TEMP_DIR, name))
+                    os.remove(fragment_path)
                 except OSError:
                     pass
 
+        def stream_ytdlp(cmd: list[str]) -> tuple[int, str]:
             proc = subprocess.Popen(
-                dl_cmd,
+                cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -178,18 +155,15 @@ def run_process(
                 errors="replace",
             )
             register_proc(proc)
-
-            last_problem = ""
+            problem = ""
             for line in proc.stdout:
                 if cancelled():
                     proc.terminate()
-                    emit_error("已取消")
-                    return
+                    return -1, ""
                 line = line.strip()
                 if not line:
                     continue
                 logger.info("yt-dlp: %s", line)
-
                 if "[download]" in line and "%" in line:
                     match = re.search(r"([\d.]+)%\s+of\s+([\d.]+\w+)\s+at\s+([\d.]+\w+/s)", line)
                     if match:
@@ -219,32 +193,363 @@ def run_process(
                     or "WARNING" in line
                     or "Retry" in line
                 ):
-                    if "ERROR" in line or "WARNING" in line:
-                        last_problem = line
+                    if "Error" in line or "WARNING" in line:
+                        problem = line
                     event_queue.put({
                         "type": "status",
                         "step": "download",
                         "message": line[:300],
                     })
-
             proc.wait()
             if cancelled():
-                emit_error("已取消")
-                return
-            if proc.returncode == 0 and os.path.isfile(output_path):
+                return -1, ""
+            return proc.returncode or 0, problem
+
+        remove_download_leftovers(False)
+
+        is_bilibili = detect_platform(url) == "bilibili"
+        use_aria2 = should_use_aria2c(url) and not is_bilibili
+        logger.info(
+            "download: aria2c=%s platform=%s format_id=%s",
+            use_aria2, detect_platform(url), format_id,
+        )
+        if is_bilibili:
+            emit("download", f"B 站分段下載，{BILIBILI_ARIA2_CONNECTIONS} 段同時進行...")
+        elif use_aria2:
+            emit("download", "偵測到 aria2c，啟用 16 執行緒加速下載...")
+        else:
+            emit("download", "開始下載...")
+
+        downloaded = False
+        if is_bilibili:
+            page_referer = url if "bilibili.com" in url else "https://www.bilibili.com/"
+            video_piece = os.path.join(config.TEMP_DIR, f"{video_id}.video.mp4")
+            audio_piece = os.path.join(config.TEMP_DIR, f"{video_id}.audio.m4a")
+            resolve_cmd = [
+                "yt-dlp", "-g",
+                "-f", f"{format_id}+bestaudio[ext=m4a]/bestaudio",
+                "--no-playlist",
+                *get_ytdlp_js_args(),
+                *cookie_args,
+                url,
+            ]
+            resolve_result = None
+            try:
+                resolve_result = subprocess.run(
+                    resolve_cmd, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=60,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                logger.warning("bilibili url resolve failed: %s", exc)
+            direct_urls = []
+            if resolve_result is not None and resolve_result.returncode == 0:
+                direct_urls = [
+                    line.strip() for line in resolve_result.stdout.splitlines()
+                    if line.strip().startswith("http")
+                ]
+            elif resolve_result is not None:
+                resolve_err = (resolve_result.stderr or "").strip().splitlines()
+                logger.warning(
+                    "bilibili url resolve failed: %s",
+                    resolve_err[-1] if resolve_err else resolve_result.returncode,
+                )
+
+            def is_relay(raw_url: str) -> bool:
+                parsed = urllib.parse.urlsplit(raw_url)
+                hostname = (parsed.hostname or "").lower()
+                os_value = (urllib.parse.parse_qs(parsed.query).get("os") or [""])[0].lower()
+                return (
+                    hostname.startswith("mcdn.")
+                    or ".mcdn." in hostname
+                    or parsed.path.lower().startswith("/v1/resource/")
+                    or os_value == "mcdn"
+                )
+
+            def with_host(raw_url: str, host: str | None) -> str:
+                if not host or is_relay(raw_url):
+                    return raw_url
+                parsed = urllib.parse.urlsplit(raw_url)
+                return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, parsed.query, ""))
+
+            host_candidates: list[str | None] = []
+            if direct_urls:
+                video_host = (urllib.parse.urlsplit(direct_urls[0]).hostname or "").lower()
+                overseas = (
+                    video_host in BILIBILI_OVERSEAS_HOSTS
+                    or video_host.endswith(".akamaized.net")
+                    or "akam" in video_host
+                )
+                if is_relay(direct_urls[0]):
+                    host_candidates = [None]
+                elif overseas:
+                    host_candidates = list(BILIBILI_MAINLAND_HOSTS)
+                elif video_host in BILIBILI_MAINLAND_HOSTS:
+                    host_candidates = [video_host] + [
+                        host for host in BILIBILI_MAINLAND_HOSTS if host != video_host
+                    ]
+                else:
+                    host_candidates = [None]
+
+            def download_direct(target_url: str, dest: str) -> tuple[int, str]:
+                # aria2c's first request has no Range, so these CDNs never answer
+                # and it stays at 0B with one connection. Ask for the length with
+                # Range first, then fetch each slice.
+                request_headers = {
+                    "Referer": page_referer,
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                }
+                probe_request = urllib.request.Request(
+                    target_url,
+                    headers={**request_headers, "Range": "bytes=0-0"},
+                )
+                try:
+                    with urllib.request.urlopen(probe_request, timeout=BILIBILI_RANGE_PROBE_TIMEOUT) as probe_response:
+                        content_range = probe_response.headers.get("Content-Range") or ""
+                        probe_response.read(1)
+                except urllib.error.HTTPError as exc:
+                    return exc.code, f"HTTP Error {exc.code}: {exc.reason}"
+                except Exception as exc:
+                    return 1, f"HTTP Error timeout: {exc}"
+
+                total_text = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
+                if not total_text.isdigit():
+                    return 1, "HTTP Error 567: no content range"
+                total_bytes = int(total_text)
+                if total_bytes <= 0:
+                    return 1, "HTTP Error 567: empty file"
+
+                marker_path = dest + ".aria2"
+                try:
+                    with open(marker_path, "wb") as marker_file:
+                        marker_file.write(b"")
+                    with open(dest, "wb") as dest_file:
+                        if total_bytes > 1:
+                            dest_file.seek(total_bytes - 1)
+                            dest_file.write(b"\0")
+                except OSError as exc:
+                    return 1, str(exc)
+
+                connection_count = min(BILIBILI_ARIA2_CONNECTIONS, total_bytes)
+                chunk_size = (total_bytes + connection_count - 1) // connection_count
+                byte_ranges: list[tuple[int, int]] = []
+                cursor = 0
+                while cursor < total_bytes:
+                    end_byte = min(total_bytes - 1, cursor + chunk_size - 1)
+                    byte_ranges.append((cursor, end_byte))
+                    cursor = end_byte + 1
+
+                received_bytes = 0
+                last_percent = -1
+                received_lock = threading.Lock()
+                chunk_errors: list[str] = []
+
+                def fetch_chunk(byte_range: tuple[int, int]) -> None:
+                    nonlocal received_bytes, last_percent
+                    if chunk_errors or cancelled():
+                        return
+                    start_byte, chunk_end = byte_range
+                    chunk_request = urllib.request.Request(
+                        target_url,
+                        headers={**request_headers, "Range": f"bytes={start_byte}-{chunk_end}"},
+                    )
+                    try:
+                        with urllib.request.urlopen(chunk_request, timeout=BILIBILI_RANGE_CHUNK_TIMEOUT) as chunk_response:
+                            payload = chunk_response.read()
+                    except urllib.error.HTTPError as exc:
+                        chunk_errors.append(f"HTTP Error {exc.code}: {exc.reason}")
+                        return
+                    except Exception as exc:
+                        chunk_errors.append(f"HTTP Error timeout: {exc}")
+                        return
+                    expected_bytes = chunk_end - start_byte + 1
+                    if len(payload) != expected_bytes:
+                        chunk_errors.append(f"HTTP Error 567: short read {len(payload)}/{expected_bytes}")
+                        return
+                    with open(dest, "r+b") as dest_file:
+                        dest_file.seek(start_byte)
+                        dest_file.write(payload)
+                    with received_lock:
+                        received_bytes += len(payload)
+                        percent = int(received_bytes * 100 / total_bytes)
+                        if percent != last_percent:
+                            last_percent = percent
+                            event_queue.put({
+                                "type": "status",
+                                "step": "download",
+                                "message": f"下載中  {percent}%",
+                            })
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=connection_count) as pool:
+                    concurrent.futures.wait([
+                        pool.submit(fetch_chunk, byte_range) for byte_range in byte_ranges
+                    ])
+
+                if cancelled():
+                    return -1, ""
+                if chunk_errors:
+                    for leftover in (dest, marker_path):
+                        try:
+                            os.remove(leftover)
+                        except OSError:
+                            pass
+                    return 1, chunk_errors[0]
+                try:
+                    os.remove(marker_path)
+                except OSError:
+                    pass
+                return 0, ""
+
+            for host_index, host in enumerate(host_candidates, start=1):
+                if cancelled():
+                    emit_error("已取消")
+                    return
+                original_host = (urllib.parse.urlsplit(direct_urls[0]).hostname or "").lower()
+                if host and (host_index > 1 or host != original_host):
+                    emit(
+                        "download",
+                        f"改走大陸節點 {host}（{host_index}/{len(host_candidates)}）...",
+                    )
+                logger.info(
+                    "bilibili cdn host %s/%s %s",
+                    host_index, len(host_candidates), host or original_host,
+                )
+                remove_download_leftovers(True)
+
+                pieces = [(direct_urls[0], video_piece)]
+                if len(direct_urls) > 1:
+                    pieces.append((direct_urls[1], audio_piece))
+                piece_failed = False
+                cdn_rejected = False
+                for raw_url, dest in pieces:
+                    if (
+                        os.path.isfile(dest)
+                        and os.path.getsize(dest) > 0
+                        and not os.path.isfile(dest + ".aria2")
+                    ):
+                        emit("download", "找到暫存檔，略過下載")
+                        continue
+                    exit_code, piece_problem = download_direct(with_host(raw_url, host), dest)
+                    if exit_code == -1:
+                        emit_error("已取消")
+                        return
+                    if exit_code != 0 or not os.path.isfile(dest):
+                        piece_failed = True
+                        cdn_rejected = any(
+                            token in piece_problem for token in ("403", "567", "timeout", "timed out")
+                        )
+                        logger.error(
+                            "bilibili piece failed: host=%s exit=%s detail=%s",
+                            host, exit_code, piece_problem,
+                        )
+                        break
+                if piece_failed:
+                    if cdn_rejected:
+                        continue
+                    break
+
+                emit("merge", "合併音訊與影像...")
+                if len(direct_urls) > 1:
+                    merge = subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-i", video_piece, "-i", audio_piece,
+                            "-c", "copy", "-map", "0:v:0", "-map", "1:a:0",
+                            "-movflags", "+faststart", output_path,
+                        ],
+                        capture_output=True, text=True,
+                        encoding="utf-8", errors="replace",
+                    )
+                else:
+                    merge = subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-i", video_piece,
+                            "-c", "copy", "-movflags", "+faststart", output_path,
+                        ],
+                        capture_output=True, text=True,
+                        encoding="utf-8", errors="replace",
+                    )
+                if merge.returncode == 0 and os.path.isfile(output_path):
+                    for piece_path in (video_piece, audio_piece):
+                        if os.path.isfile(piece_path):
+                            try:
+                                os.remove(piece_path)
+                            except OSError:
+                                pass
+                    downloaded = True
+                    break
+                logger.error("bilibili merge failed: %s", (merge.stderr or "")[-500:])
                 break
-            cdn_rejected = "403" in last_problem or "567" in last_problem
-            logger.error(
-                "download failed: exit=%s video_id=%s attempt=%s/%s detail=%s",
-                proc.returncode, video_id, attempt, cdn_attempts, last_problem,
-            )
-            if is_bilibili and cdn_rejected and attempt < cdn_attempts:
-                continue
-            if last_problem:
-                emit_error(f"yt-dlp 下載失敗：{last_problem[:300]}")
+
+        if not downloaded:
+            # A rejected Bilibili host keeps failing on the same URL. Fail that
+            # attempt quickly, then extract again so the next host can be used.
+            dl_cmd = [
+                "yt-dlp",
+                "-f", f"{format_id}+bestaudio[ext=m4a]/bestaudio",
+                "--merge-output-format", "mp4",
+                "--no-playlist",
+                "--newline",
+                *get_ytdlp_js_args(),
+                "--retries", "1" if is_bilibili else "15",
+                "--fragment-retries", "1" if is_bilibili else "15",
+                "--retry-sleep", "3",
+                "--fixup", "force",
+                *cookie_args,
+                "-o", output_path,
+                url,
+            ]
+
+            if use_aria2:
+                aria2c_exe = get_aria2c_cmd()
+                dl_cmd += [
+                    "--external-downloader", aria2c_exe,
+                    "--external-downloader-args",
+                    "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M"
+                    " --max-connection-per-server=16"
+                    " --retry-wait=3 --max-tries=15",
+                ]
+            elif is_bilibili:
+                # Backup CDN answers HTTP 567 without Range.
+                dl_cmd += ["--add-headers", "Range:bytes=0-", "--concurrent-fragments", "1"]
             else:
-                emit_error("yt-dlp 下載失敗，請檢查網址或 cookie")
-            return
+                dl_cmd += ["--concurrent-fragments", "4"]
+
+            cdn_attempts = BILIBILI_CDN_ATTEMPTS if is_bilibili else 1
+            last_problem = ""
+            for attempt in range(1, cdn_attempts + 1):
+                if cancelled():
+                    emit_error("已取消")
+                    return
+                if attempt > 1:
+                    emit(
+                        "download",
+                        f"B 站 CDN 拒絕，重新取得位址（{attempt}/{cdn_attempts}）...",
+                    )
+                remove_download_leftovers(True)
+                attempt_cmd = list(dl_cmd)
+                if is_bilibili and attempt > 1:
+                    attempt_cmd += ["--no-overwrites"]
+                exit_code, last_problem = stream_ytdlp(attempt_cmd)
+                if exit_code == -1:
+                    emit_error("已取消")
+                    return
+                if exit_code == 0 and os.path.isfile(output_path):
+                    break
+                cdn_rejected = "403" in last_problem or "567" in last_problem
+                logger.error(
+                    "download failed: exit=%s video_id=%s attempt=%s/%s detail=%s",
+                    exit_code, video_id, attempt, cdn_attempts, last_problem,
+                )
+                if is_bilibili and cdn_rejected and attempt < cdn_attempts:
+                    continue
+                if last_problem:
+                    emit_error(f"yt-dlp 下載失敗：{last_problem[:300]}")
+                else:
+                    emit_error("yt-dlp 下載失敗，請檢查網址或 cookie")
+                return
 
         if not os.path.isfile(output_path):
             emit_error("下載完成但找不到輸出檔案")
@@ -460,12 +765,18 @@ def run_process(
         emit_error(f"意外錯誤：{exc}")
 
     finally:
-        if output_path and os.path.isfile(output_path):
-            try:
-                os.remove(output_path)
-                logger.debug("temp removed: %s", output_path)
-            except Exception as exc:
-                logger.warning("temp cleanup failed: %s (%s)", output_path, exc)
+        for piece_path in (output_path, video_piece, audio_piece):
+            if not piece_path:
+                continue
+            for suffix in ("", ".part", ".ytdl", ".aria2", ".tmp"):
+                leftover = piece_path + suffix
+                if not os.path.isfile(leftover):
+                    continue
+                try:
+                    os.remove(leftover)
+                    logger.debug("temp removed: %s", leftover)
+                except Exception as exc:
+                    logger.warning("temp cleanup failed: %s (%s)", leftover, exc)
         if cookie_path and os.path.isfile(cookie_path):
             try:
                 os.remove(cookie_path)

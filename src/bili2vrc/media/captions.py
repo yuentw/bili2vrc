@@ -11,8 +11,8 @@ from bili2vrc import config
 
 logger = logging.getLogger("bili2vrchat")
 
-# Visible size tracks frame height (YouTube CC is about 5% of the picture).
-CAPTION_FONT_SIZE_RATIO = 0.05
+# Visible size tracks frame height (YouTube CC is about 5% of the picture; 0.06 is 1.2×).
+CAPTION_FONT_SIZE_RATIO = 0.06
 CAPTION_MARGIN_RATIO = 0.08
 CAPTION_BOX_PADDING_RATIO = 0.008
 # ASS alpha: 00 opaque, FF transparent. 0x4D ≈ 70% opaque, matching YouTube CC.
