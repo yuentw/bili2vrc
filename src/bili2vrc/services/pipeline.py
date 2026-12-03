@@ -154,6 +154,7 @@ def run_process(
         )
         register_proc(proc)
 
+        last_problem = ""
         for line in proc.stdout:
             if cancelled():
                 proc.terminate()
@@ -162,30 +163,58 @@ def run_process(
             line = line.strip()
             if not line:
                 continue
+            logger.info("yt-dlp: %s", line)
 
             if "[download]" in line and "%" in line:
                 match = re.search(r"([\d.]+)%\s+of\s+([\d.]+\w+)\s+at\s+([\d.]+\w+/s)", line)
                 if match:
                     pct, total, speed = match.group(1), match.group(2), match.group(3)
-                    emit("download", f"下載中  {pct}%  |  {total}  @  {speed}")
+                    event_queue.put({
+                        "type": "status",
+                        "step": "download",
+                        "message": f"下載中  {pct}%  |  {total}  @  {speed}",
+                    })
                 else:
                     match2 = re.search(r"([\d.]+)%", line)
                     if match2:
-                        emit("download", f"下載中  {match2.group(1)}%")
+                        event_queue.put({
+                            "type": "status",
+                            "step": "download",
+                            "message": f"下載中  {match2.group(1)}%",
+                        })
             elif "[Merger]" in line or "Merging formats" in line:
                 emit("merge", "合併音訊與影像...")
             elif "has already been downloaded" in line:
                 emit("download", "找到暫存檔，略過下載")
             elif "[ffmpeg]" in line:
                 emit("merge", "後製處理 (ffmpeg)...")
+            elif (
+                line.startswith("[")
+                or "ERROR" in line
+                or "WARNING" in line
+                or "Retry" in line
+            ):
+                if "ERROR" in line or "WARNING" in line:
+                    last_problem = line
+                event_queue.put({
+                    "type": "status",
+                    "step": "download",
+                    "message": line[:300],
+                })
 
         proc.wait()
         if cancelled():
             emit_error("已取消")
             return
         if proc.returncode != 0:
-            logger.error("download failed: exit=%s video_id=%s", proc.returncode, video_id)
-            emit_error("yt-dlp 下載失敗，請檢查網址或 cookie")
+            logger.error(
+                "download failed: exit=%s video_id=%s detail=%s",
+                proc.returncode, video_id, last_problem,
+            )
+            if last_problem:
+                emit_error(f"yt-dlp 下載失敗：{last_problem[:300]}")
+            else:
+                emit_error("yt-dlp 下載失敗，請檢查網址或 cookie")
             return
 
         if not os.path.isfile(output_path):
