@@ -176,7 +176,7 @@ set "PATH=%~dp0.bun\bin;%PATH%"
 echo [bili2vrchat] bun installed.
 exit /b 0
 
-:ensure_frontendimage.png
+:ensure_frontend
 set "APP_VERSION="
 for /f "usebackq tokens=3 delims= " %%a in (`findstr /b /c:"version = " "%~dp0pyproject.toml"`) do set "APP_VERSION=%%~a"
 if not defined APP_VERSION (
