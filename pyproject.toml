@@ -10,7 +10,7 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "requests>=2.31",
     "uvicorn[standard]>=0.30",
-    "yt-dlp>=2026.8.19",
+    "yt-dlp>=2026.11.23",
     "yt-dlp-getpot-wpc>=1.1.2",
 ]
 
