@@ -4,7 +4,7 @@
 
 [English](README.md) | **繁體中文**
 
-用於下載 **Bilibili / YouTube** 影片，並透過 **R2 S3 API** 上傳至**你自己的 Cloudflare R2 儲存桶**。產生**直連網址**，可在 **VRChat** 觀看，並支援**影片倍速**、**CBR／VBR 編碼**與硬體加速。**不需要**部署 Cloudflare Worker。
+下載 Bilibili 或 YouTube 的影片，再用 R2 的 S3 API 上傳到你自己的 Cloudflare R2。上傳後會給一條 VRChat 能直接開的網址。可以改播放速度、選 CBR 或 VBR，也會用硬體編碼。不用另外部署 Cloudflare Worker。
 
 ```
 瀏覽器 → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat 直連
@@ -14,7 +14,7 @@
 
 - 支援 **Bilibili**、**YouTube** 下載（yt-dlp）
 - **輸出模式**：**保留原始**（UI 預設）／**AV1**／**H.264**（偏 VRChat 相容重編碼）
-- **播放速度**（上傳前永久變更；≠ 1.0x 會強制重編碼，並自動取消保留原始）
+- **播放速度**：不是 1 倍就會重編碼。速度會寫進檔案，沒辦法維持「保留原始」
 - **HDR → SDR**（所選格式為 HDR／HDR10／HLG 時）：可選 tonemap 後再編碼
 - **Mapping**（進階）：**Mobius**（預設）／**BT.2390**／**Hable**，經 ffmpeg `libplacebo`（Vulkan GPU；非 NVENC）
 - **編碼模式**：**VBR**（品質 + 碼率上限）／**CBR**（固定碼率）
@@ -25,7 +25,8 @@
 - 上傳至**你的 R2 bucket**；完成後以 **R2 公開網址**預覽（不經本機串流）
 - UI 可選**保存時間**（1 小時／1 天／7 天／30 天／永久），背景自動清理過期檔案
 - Cookie 僅存於**瀏覽器 localStorage**
-- **貼上**會讀取剪貼簿再獲取格式；非文字內容（例如圖片）會忽略，按鈕仍可再按；僅在瀏覽器禁止讀取剪貼簿時才進入 Ctrl+V 等待（常見於區網 HTTP）
+- **貼上**會先讀剪貼簿，是文字網址才獲取格式。剪貼簿若是圖片或空白，這次不會動作，可以再按。只有瀏覽器不讓網頁讀剪貼簿時（常見是區網的 HTTP），才改等你按 Ctrl+V
+- YouTube 可把 CC 字幕燒進畫面，字級跟著影片解析度
 
 ---
 
@@ -39,7 +40,7 @@
 | JS runtime（YouTube） | YouTube 必需 | yt-dlp 使用 **node → bun → deno**（`YTDLP_JS_RUNTIME`）。啟動腳本已會安裝 **Bun**，足以跑 YouTube |
 | [Bun](https://bun.sh/) | 是（前端） | 啟動腳本可裝到專案 `.bun`，並在需要時建置前端 |
 | Cloudflare R2 儲存桶 | 是 | 見下方 [R2 設定教學](#cloudflare-r2-設定教學) |
-| [aria2](https://github.com/aria2/aria2) | 可選 | 加速 Bilibili 下載；**啟動腳本不附帶**；**不用於 YouTube** |
+| [aria2](https://github.com/aria2/aria2) | 否 | 現在的 Bilibili、YouTube 下載都不會呼叫 aria2c。啟動腳本也不會附上它 |
 
 ### Python 依賴（`pyproject.toml` + `uv.lock`）
 
@@ -86,7 +87,7 @@
    - **Access Key ID** → `R2_ACCESS_KEY_ID`
    - **Secret Access Key** → `R2_SECRET_ACCESS_KEY`
 
-> Secret 只顯示**一次**，請妥善保存。遺失請重新建立 Token。
+> Secret 只顯示一次，關掉頁面就看不到。請自己抄下來。掉了就重建 Token。
 
 ### 4. 公開存取（給 VRChat 直連）
 
@@ -113,7 +114,7 @@ R2 預設為私有。要讓 VRChat 用 HTTP 網址播放：
 
 ## 設定 bili2vrchat
 
-兩種方式（環境變數會覆蓋 `src/bili2vrc/config.py`）。也可把 [.env.example](.env.example) 複製成 `.env`——匯入時會執行 `load_dotenv()`。
+兩種方式（環境變數會覆蓋 `src/bili2vrc/config.py`）。也可以把 [.env.example](.env.example) 複製成 `.env`。程式啟動時會用 `load_dotenv()` 讀它。
 
 ### 方式 A — 改 `src/bili2vrc/config.py`（本機最簡單）
 
@@ -171,8 +172,7 @@ export R2_PUBLIC_BASE_URL=https://pub-xxxx.r2.dev
 ### Windows
 
 1. 設定 R2（見上方）；可選：把 `.env.example` 複製成 `.env`
-2. 可選：若要加速 Bilibili，從 [aria2 releases](https://github.com/aria2/aria2/releases) 下載 `aria2c.exe` 放在專案根目錄
-3. 執行：
+2. 執行：
 
 ```bat
 start.ps1
@@ -191,7 +191,7 @@ cd ..
 uv run app.py
 ```
 
-4. 開啟 [http://localhost:5000](http://localhost:5000)（剪貼簿權限請用 localhost／HTTPS）
+3. 開啟 [http://localhost:5000](http://localhost:5000)。要用「貼上」讀剪貼簿，請開 localhost 或 HTTPS。
 
 ### Unix（macOS / Linux）
 
@@ -206,8 +206,6 @@ sudo apt update
 sudo apt install -y ffmpeg nodejs curl
 # uv：https://docs.astral.sh/uv/getting-started/installation/
 ```
-
-可選 aria2：`brew install aria2` 或 `sudo apt install -y aria2`。
 
 **啟動：**
 
@@ -224,7 +222,7 @@ cd frontend && bun install && bun run generate && cd ..
 uv run app.py
 ```
 
-開啟 [http://localhost:5000](http://localhost:5000)。區網請用 `http://<主機IP>:5000`（區網 HTTP **無法**申請 clipboard-read 權限——請貼到網址欄，或使用 Ctrl+V 後備）。
+開啟 [http://localhost:5000](http://localhost:5000)。區網請開 `http://<主機IP>:5000`。這種 HTTP 網址不能讀剪貼簿。請把網址貼進輸入框，或等畫面提示後按 Ctrl+V。
 
 舊版 **retro UI** 仍在 [http://localhost:5000/retro](http://localhost:5000/retro)（主畫面沒有連結）。
 
@@ -248,9 +246,9 @@ cd frontend && bun run dev   # :3000 — 熱更新；/api/* → :5000
 
 #### 容器內轉碼
 
-映像檔內建 **靜態 ffmpeg**（可攜、多架構）。轉碼**僅 CPU 軟體編碼** — 依輸出格式為 `libx264`、`libx265` 或 `libsvtav1`。
+映像檔內建靜態 ffmpeg，可攜、多架構。轉碼只用 CPU，編碼器是 `libx264`、`libx265` 或 `libsvtav1`，看你選的輸出。
 
-> **Docker 不支援硬體編碼器。** bundled ffmpeg **不含** NVIDIA NVENC、Intel QSV、AMD AMF、VAAPI、Apple VideoToolbox。傳入 `--gpus` 或設 `HW_ENCODER=h264_nvenc`（或其他硬體編碼器）在容器內**無效**。**不支援**掛載宿主 ffmpeg（合併失敗、缺少 shared library、glibc 不相容）。若需 NVENC 或其他 GPU 編碼，請在宿主機**原生執行** bili2vrc（見 [安裝與執行](#安裝與執行)）。
+> Docker 裡沒有硬體編碼。映像檔的 ffmpeg 不含 NVENC、QSV、AMF、VAAPI、VideoToolbox。加 `--gpus` 或設定 `HW_ENCODER=h264_nvenc` 不會生效。不要把本機的 ffmpeg 掛進容器，合併會失敗，也會缺程式庫或 glibc 不合。要用 GPU 編碼，請在本機直接跑（見 [安裝與執行](#安裝與執行)）。
 
 Docker 內亦無 HDR→SDR tonemap（`libplacebo`）。
 
@@ -280,7 +278,7 @@ docker run --rm -p 5000:5000 \
   mio9/bili2vrc:latest
 ```
 
-映像檔以 Bun 建置 Nuxt 前端；Python 依賴由 `uv sync`（`uv.lock`）安裝；`CMD` 為 `uv run app.py`。含靜態 **ffmpeg**（僅軟體轉碼）、**aria2**、**nodejs**。R2／S3 憑證請用 `--env-file` 傳入，勿寫進映像檔。
+映像檔以 Bun 建置 Nuxt 前端；Python 依賴由 `uv sync`（`uv.lock`）安裝；`CMD` 為 `uv run app.py`。含靜態 ffmpeg（只做軟體轉碼）和 nodejs。映像檔裡也有 aria2，Bilibili 和 YouTube 下載不會用。R2／S3 憑證請用 `--env-file` 傳入，勿寫進映像檔。
 
 ---
 
@@ -309,13 +307,13 @@ docker run --rm -p 5000:5000 \
 
 ## 使用方式
 
-1. **貼上網址** — Bilibili 或 YouTube 連結 → **獲取格式**。**貼上**會讀取剪貼簿再獲取；若剪貼簿不是文字（例如圖片）則不做任何事，可再複製網址後重按
+1. **貼上網址**：貼上 Bilibili 或 YouTube 網址，按獲取格式。「貼上」會先讀剪貼簿。若剪貼簿不是文字（例如圖片），這次不會動作，複製網址後可以再按
 2. **Cookie（若需要）** — 年齡限制／會員影片：匯出 `cookies.txt` 並在 UI 上傳（僅存瀏覽器）。見 [cookies/README.md](cookies/README.md)
 3. **選格式** — 選解析度／編碼／動態範圍（會填入「原始」碼率）。HDR 列會顯示 `HDR`／`HDR10`／`HLG`
 4. **上傳選項**
    - **自訂路徑** — 可選物件 key；空白則隨機 `f_xxxxxx`
    - **保存時間** — 1 小時／1 天／7 天／30 天／永久（非永久會自動刪除）
-   - **播放速度** — 上傳前永久變更；≠ 1.0x 會重編碼（CFR、音高保留）並切到 **AV1**
+   - **播放速度**：不是 1 倍就會重編碼成固定幀率，音高保留，介面改選 AV1。速度會寫進檔案
    - **輸出模式** — **保留原始**（預設；僅 faststart）／**AV1**／**H.264**（偏 VRChat 的 Main Profile）
    - **HDR → SDR** — 僅在所選格式為 HDR 時顯示；下載該串流後 tonemap 成 SDR（強制重編碼，取消保留原始）
    - **進階編碼**
@@ -430,11 +428,11 @@ docker run --rm -p 5000:5000 \
 | YouTube 獲取失敗 | 需要 JS runtime：Node.js、Bun 或 Deno（`node -version`／啟動腳本已會裝 Bun） |
 | 找不到 `uv`／`bun`／`ffmpeg` | 跑 `start.ps1`／`start.bat`／`start.sh`（會裝到 `.uv`／`.bun`／`.ffmpeg`），或自行安裝 |
 | 前端空白／找不到頁面 | 執行 `cd frontend && bun install && bun run generate` |
-| Bilibili 很慢 | Windows：將 `aria2c.exe` 放在專案根目錄；或安裝 aria2 至 `PATH`。獲取格式時選擇非 H.264 來源編碼（如 AV1／H.265／VP9）也可加快下載 |
+| Bilibili 很慢 | 程式會自己分段下載。來源若是海外或 Akamai 節點，會改連大陸節點。還是慢的話，獲取格式時改選檔案較小的編碼（AV1、H.265、VP9） |
 | 過期檔還在 bucket | 應用程式必須在跑才會清理；或等到下次掃描間隔 |
 | VRChat 播不了／不能跳轉 | 輸出模式改用 **H.264**；確認已設 `R2_PUBLIC_BASE_URL` |
 | 改倍速後檔案暴肥 | 改用 **CBR**，或降低 VBR 上限／CRF；優先自訂碼率預設 |
-| 按貼上沒反應 | 剪貼簿可能是圖片／空白；把網址複製成文字再按一次**貼上**。區網 HTTP 瀏覽器會擋 clipboard-read——請貼到網址欄，或等 Ctrl+V 提示 |
+| 按貼上沒反應 | 剪貼簿可能是圖片或空白。把網址複製成文字，再按一次「貼上」。區網 HTTP 不能讀剪貼簿。請把網址貼進輸入框，或等 Ctrl+V 提示 |
 | 貼上讀不到剪貼簿 | 用 `http://127.0.0.1:5000` 或 HTTPS；區網 HTTP 請用 Ctrl+V 後備或手動貼上 |
 | HDR 過曝／灰階怪異 | 對 HDR 格式開啟 **HDR → SDR**，或換 **Mapping**（Mobius／BT.2390／Hable）。需 ffmpeg 含 **libplacebo** + Vulkan |
 | 1.0x 會重編碼嗎？ | 僅在**保留原始**且未開 HDR→SDR：不會（faststart + 驗證）。**AV1**／**H.264**／改倍速／HDR→SDR 一定重編碼 |
