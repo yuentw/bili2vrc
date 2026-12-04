@@ -4,7 +4,7 @@
 
 **English** | [繁體中文](README_zh-TW.md)
 
-Web UI to download **Bilibili / YouTube** videos and upload them to **your own Cloudflare R2 bucket** via the **R2 S3 API**. Produces a **direct URL for watching in VRChat**, with optional **playback speed**, **CBR / VBR encoding**, and hardware acceleration. No Cloudflare Worker required.
+Downloads Bilibili or YouTube videos, then uploads them to your own Cloudflare R2 bucket through the R2 S3 API. The upload returns a URL that VRChat can open directly. You can change playback speed, choose CBR or VBR, and use hardware encoding. You do not need to deploy a Cloudflare Worker.
 
 ```
 Browser → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat direct URL
@@ -14,7 +14,7 @@ Browser → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat direct URL
 
 - Download from **Bilibili** and **YouTube** (yt-dlp)
 - **Output modes**: **Keep original** (UI default) / **AV1** / **H.264** (VRChat-oriented re-encode)
-- **Playback speed** (permanent change before upload; ≠ 1.0x forces re-encode and auto-switches off Keep original)
+- **Playback speed**: anything other than 1× is re-encoded. The speed is written into the file, so Keep original is not available
 - **HDR → SDR** (when the selected format is HDR / HDR10 / HLG): optional tonemap before encode
 - **Tonemap mapping** (advanced): **Mobius** (default) / **BT.2390** / **Hable** via ffmpeg `libplacebo` (Vulkan GPU; not NVENC)
 - **Encode modes**: **VBR** (quality + bitrate ceiling) / **CBR** (fixed bitrate)
@@ -25,7 +25,8 @@ Browser → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat direct URL
 - Upload to **your R2 bucket**; result preview uses the **R2 public URL** (not local streaming)
 - **TTL** in the UI (1 h / 1 d / 7 d / 30 d / forever) with background expiry cleanup
 - Cookies stored in **browser localStorage** only
-- **Paste** reads the clipboard then fetches formats; non-text clipboard (e.g. an image) is ignored so the button stays usable; Ctrl+V wait only if the browser blocks clipboard-read (typical on LAN HTTP)
+- **Paste** reads the clipboard first and fetches formats only when it is a text URL. An image or an empty clipboard does nothing, and you can click again. Ctrl+V is used only when the browser will not let the page read the clipboard (typical for HTTP on a LAN)
+- YouTube CC can be burned into the picture. Font size follows the video resolution
 
 ---
 
@@ -39,7 +40,7 @@ Browser → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat direct URL
 | JS runtime (YouTube) | Yes for YouTube | yt-dlp uses **node → bun → deno** (`YTDLP_JS_RUNTIME`). Start scripts already install **Bun**, which is enough for YouTube |
 | [Bun](https://bun.sh/) | Yes (frontend) | Start scripts install into `.bun` and build the frontend if needed |
 | Cloudflare R2 bucket | Yes | see [R2 setup](#cloudflare-r2-setup) below |
-| [aria2](https://github.com/aria2/aria2) | Optional | faster Bilibili downloads; **not bundled** by start scripts; **not used for YouTube** |
+| [aria2](https://github.com/aria2/aria2) | No | Bilibili and YouTube downloads do not call aria2c. Start scripts do not bundle it |
 
 ### Python dependencies (`pyproject.toml` + `uv.lock`)
 
@@ -86,7 +87,7 @@ You only need an **R2 bucket** and an **API token**. No Worker deployment.
    - **Access Key ID** → `R2_ACCESS_KEY_ID`
    - **Secret Access Key** → `R2_SECRET_ACCESS_KEY`
 
-> The secret is shown **once**. Store it safely. If lost, create a new token.
+> The secret is shown once. After you leave the page, you cannot see it again. Copy it down. If you lose it, create a new token.
 
 ### 4. Public access (for VRChat direct links)
 
@@ -113,7 +114,7 @@ After upload, the in-page preview uses the **R2 public URL**. If the local serve
 
 ## Configure bili2vrchat
 
-Two ways (env vars override `src/bili2vrc/config.py`). You can also copy [.env.example](.env.example) to `.env` — `load_dotenv()` runs on import.
+Two ways (env vars override `src/bili2vrc/config.py`). You can also copy [.env.example](.env.example) to `.env`. The app reads it with `load_dotenv()` on startup.
 
 ### Option A — Edit `src/bili2vrc/config.py` (simplest for local use)
 
@@ -171,8 +172,7 @@ export R2_PUBLIC_BASE_URL=https://pub-xxxx.r2.dev
 ### Windows
 
 1. Configure R2 (see above); optional: copy `.env.example` to `.env`
-2. Optional: for faster Bilibili downloads, download `aria2c.exe` from [aria2 releases](https://github.com/aria2/aria2/releases) and place it in the project root
-3. Run:
+2. Run:
 
 ```bat
 start.ps1
@@ -191,7 +191,7 @@ cd ..
 uv run app.py
 ```
 
-4. Open [http://localhost:5000](http://localhost:5000) (use localhost / HTTPS for clipboard permission)
+3. Open [http://localhost:5000](http://localhost:5000). To use Paste with the clipboard, open localhost or HTTPS.
 
 ### Unix (macOS / Linux)
 
@@ -206,8 +206,6 @@ sudo apt update
 sudo apt install -y ffmpeg nodejs curl
 # uv: https://docs.astral.sh/uv/getting-started/installation/
 ```
-
-Optional aria2: `brew install aria2` or `sudo apt install -y aria2`.
 
 **Start:**
 
@@ -224,7 +222,7 @@ cd frontend && bun install && bun run generate && cd ..
 uv run app.py
 ```
 
-Open [http://localhost:5000](http://localhost:5000). On LAN: `http://<host-ip>:5000` (LAN HTTP **cannot** request clipboard-read permission — paste into the URL field or use the Ctrl+V fallback).
+Open [http://localhost:5000](http://localhost:5000). On a LAN, open `http://<host-ip>:5000`. That HTTP address cannot read the clipboard. Paste the URL into the input, or wait for the prompt and press Ctrl+V.
 
 An older **retro UI** still exists at [http://localhost:5000/retro](http://localhost:5000/retro) (not linked from the main page).
 
@@ -248,9 +246,9 @@ Build:
 
 #### Transcode in container
 
-The image includes **static ffmpeg** (portable, multi-arch). Transcode is **CPU software only** — `libx264`, `libx265`, or `libsvtav1` depending on output codec.
+The image includes a static ffmpeg build. It is portable and multi-arch. Transcoding uses the CPU only. The encoder is `libx264`, `libx265`, or `libsvtav1`, depending on the output you pick.
 
-> **No hardware encoders in Docker.** The bundled ffmpeg has **no NVIDIA NVENC**, Intel QSV, AMD AMF, VAAPI, or Apple VideoToolbox. Passing `--gpus` or setting `HW_ENCODER=h264_nvenc` (or any other hardware encoder) **does not work** in the container. Mounting host ffmpeg is **not supported** (broken merges, missing shared libraries, glibc mismatches). For NVENC or other GPU encode, run bili2vrc **natively** on the host ([Install & run](#install--run)).
+> Docker has no hardware encoding. The image ffmpeg does not include NVENC, QSV, AMF, VAAPI, or VideoToolbox. Adding `--gpus` or setting `HW_ENCODER=h264_nvenc` has no effect. Do not mount the host ffmpeg into the container: merges fail, and shared libraries or glibc will not match. For GPU encoding, run on the machine itself ([Install & run](#install--run)).
 
 HDR→SDR tonemap (`libplacebo`) is also unavailable in Docker.
 
@@ -280,7 +278,7 @@ docker run --rm -p 5000:5000 \
   mio9/bili2vrc:latest
 ```
 
-Image: Bun builds Nuxt frontend; Python deps via `uv sync` from `uv.lock`; `CMD` is `uv run app.py`. Includes static **ffmpeg** (software transcode only), **aria2**, **nodejs**. Pass R2/S3 credentials via `--env-file` (do not bake secrets into the image).
+Image: Bun builds Nuxt frontend; Python deps via `uv sync` from `uv.lock`; `CMD` is `uv run app.py`. Includes static ffmpeg (software transcode only) and nodejs. The image also contains aria2; Bilibili and YouTube downloads do not use it. Pass R2/S3 credentials via `--env-file` (do not bake secrets into the image).
 
 ---
 
@@ -309,13 +307,13 @@ Deep link format: `http://localhost:5000/?url=<encoded video URL>`
 
 ## Usage
 
-1. **Paste URL** — Bilibili or YouTube link → **Fetch formats**. **Paste** reads the clipboard then fetches; if the clipboard is not text (e.g. an image), it does nothing so you can copy a URL and click again
+1. **Paste URL**: paste a Bilibili or YouTube link, then click Fetch formats. Paste reads the clipboard first. If the clipboard is not text (for example an image), nothing happens; copy the URL and click again
 2. **Cookies (if needed)** — age-restricted / member videos: export `cookies.txt` and upload in the UI (stored in browser only). See [cookies/README.md](cookies/README.md)
 3. **Pick a format** — choose resolution / codec / dynamic range (fills “original” bitrate). HDR rows show `HDR` / `HDR10` / `HLG`
 4. **Upload options**
    - **Custom path** — optional object key; empty = random `f_xxxxxx`
    - **Retention** — 1 h / 1 d / 7 d / 30 d / forever (auto-delete when not forever)
-   - **Playback speed** — permanent change before upload; ≠ 1.0x re-encodes (CFR, pitch preserved) and switches to **AV1**
+   - **Playback speed**: anything other than 1× is re-encoded at a constant frame rate, with pitch preserved, and the UI switches to AV1. The speed is written into the file
    - **Output mode** — **Keep original** (default; faststart only) / **AV1** / **H.264** (VRChat-oriented Main Profile)
    - **HDR → SDR** — shown only when the selected format is HDR; downloads that stream then tonemaps to SDR (forces re-encode, switches off Keep original)
    - **Advanced encoding**
@@ -430,11 +428,11 @@ Login cookies for restricted videos are stored in **browser localStorage**, not 
 | YouTube fetch fails | Need a JS runtime: Node.js, Bun, or Deno (`node -version` / start scripts already install Bun) |
 | `uv` / `bun` / `ffmpeg` not found | Run `start.ps1` / `start.bat` / `start.sh` (installs into `.uv` / `.bun` / `.ffmpeg`), or install manually |
 | Frontend missing / blank UI | Run `cd frontend && bun install && bun run generate` |
-| Bilibili slow | Add `aria2c.exe` to project root (Windows) or install aria2 to `PATH`. When fetching formats, choosing a non-H.264 source codec (e.g. AV1 / H.265 / VP9) can also speed up downloads |
+| Bilibili slow | The app downloads in segments. An overseas or Akamai host is switched to a mainland node. If it is still slow, pick a smaller source codec when fetching formats (AV1, H.265, or VP9) |
 | Expired files still in bucket | App must be running for cleanup; or wait until next scan interval |
 | VRChat won’t play / can’t seek | Use output mode **H.264**; ensure `R2_PUBLIC_BASE_URL` is set |
 | File balloons after speed change | Use **CBR** or a lower VBR ceiling / CRF; prefer custom bitrate presets |
-| Paste does nothing | Clipboard may be an image / empty; copy the URL as text and click **Paste** again. On LAN HTTP the browser blocks clipboard-read — paste into the URL field or wait for the Ctrl+V prompt |
+| Paste does nothing | The clipboard may be an image or empty. Copy the URL as text and click Paste again. LAN HTTP cannot read the clipboard. Paste the URL into the input, or wait for the Ctrl+V prompt |
 | Paste can’t read clipboard | Use `http://127.0.0.1:5000` or HTTPS; on LAN HTTP use Ctrl+V fallback or paste manually |
 | HDR looks washed / crushed | Enable **HDR → SDR** on an HDR format; try another **Mapping** (Mobius / BT.2390 / Hable). Needs ffmpeg with **libplacebo** + Vulkan |
 | Does 1.0x re-encode? | Only with **Keep original** and HDR→SDR off: no (faststart + verify). **AV1** / **H.264** / speed change / HDR→SDR always re-encode |
