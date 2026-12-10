@@ -5,6 +5,7 @@ import html
 import logging
 import os
 import re
+import struct
 import subprocess
 
 from bili2vrc import config
@@ -13,6 +14,7 @@ logger = logging.getLogger("bili2vrchat")
 
 # Visible size tracks frame height (YouTube CC is about 5% of the picture; 0.06 is 1.2×).
 CAPTION_FONT_SIZE_RATIO = 0.06
+CAPTION_KTV_SIZE_RATIO = 0.08
 CAPTION_MARGIN_RATIO = 0.08
 CAPTION_BOX_PADDING_RATIO = 0.008
 # ASS alpha: 00 opaque, FF transparent. 0x4D ≈ 70% opaque, matching YouTube CC.
@@ -100,14 +102,146 @@ def probe_video_size(filepath: str) -> tuple[int, int]:
     return 1920, 1080
 
 
+def caption_fonts_dir() -> str:
+    return os.path.join(config.BASE_DIR, "assets", "fonts")
+
+
+def _u16(data: bytes, offset: int) -> int:
+    return struct.unpack_from(">H", data, offset)[0]
+
+
+def _i16(data: bytes, offset: int) -> int:
+    return struct.unpack_from(">h", data, offset)[0]
+
+
+def _font_tables(data: bytes) -> dict[str, tuple[int, int]]:
+    origin = 0
+    if data[:4] == b"ttcf" and len(data) >= 16:
+        origin = int.from_bytes(data[12:16], "big")
+    if origin + 12 > len(data):
+        return {}
+    count = _u16(data, origin + 4)
+    tables: dict[str, tuple[int, int]] = {}
+    record = origin + 12
+    for _index in range(count):
+        if record + 16 > len(data):
+            break
+        tag = data[record:record + 4].decode("latin1")
+        offset = int.from_bytes(data[record + 8:record + 12], "big")
+        length = int.from_bytes(data[record + 12:record + 16], "big")
+        tables[tag] = (offset, length)
+        record += 16
+    return tables
+
+
+def _decode_font_name(raw: bytes, platform_id: int) -> str:
+    if platform_id in (0, 3):
+        text = raw.decode("utf-16-be", errors="replace")
+    else:
+        text = raw.decode("latin1", errors="replace")
+    return text.replace("\x00", "").strip()
+
+
+def _font_family_and_ratio(data: bytes) -> tuple[str | None, float | None]:
+    tables = _font_tables(data)
+    family = None
+    name_table = tables.get("name")
+    if name_table:
+        name_offset, name_length = name_table
+        if name_offset + 6 <= len(data):
+            record_count = _u16(data, name_offset + 2)
+            storage = name_offset + _u16(data, name_offset + 4)
+            best: dict[int, tuple[int, str]] = {}
+            for index in range(record_count):
+                record = name_offset + 6 + index * 12
+                if record + 12 > name_offset + name_length:
+                    break
+                platform_id = _u16(data, record)
+                name_id = _u16(data, record + 6)
+                length = _u16(data, record + 8)
+                text_offset = storage + _u16(data, record + 10)
+                if name_id not in (1, 16) or text_offset + length > len(data):
+                    continue
+                text = _decode_font_name(data[text_offset:text_offset + length], platform_id)
+                if not text:
+                    continue
+                score = 4 if platform_id == 3 else 2 if platform_id == 0 else 0
+                previous = best.get(name_id)
+                if previous is None or score >= previous[0]:
+                    best[name_id] = (score, text)
+            if 16 in best:
+                family = best[16][1]
+            elif 1 in best:
+                family = best[1][1]
+
+    ratio = None
+    head = tables.get("head")
+    os2 = tables.get("OS/2")
+    if head and os2 and head[0] + 20 <= len(data):
+        units_per_em = _u16(data, head[0] + 18)
+        os2_offset, os2_length = os2
+        if units_per_em and os2_offset + 76 <= len(data):
+            version = _u16(data, os2_offset)
+            cap_height = 0
+            if version >= 2 and os2_length >= 90 and os2_offset + 90 <= len(data):
+                cap_height = _i16(data, os2_offset + 88)
+            measure = cap_height if cap_height > 0 else _u16(data, os2_offset + 74)
+            if measure > 0:
+                ratio = measure / units_per_em
+    return family, ratio
+
+
+def read_font_face(path: str) -> tuple[str | None, float | None]:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None, None
+    return _font_family_and_ratio(data)
+
+
+def list_caption_fonts() -> list[dict]:
+    directory = caption_fonts_dir()
+    if not os.path.isdir(directory):
+        return []
+    fonts = []
+    for name in sorted(os.listdir(directory)):
+        if not name.lower().endswith((".ttf", ".otf", ".ttc")):
+            continue
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path):
+            continue
+        family, _ratio = read_font_face(path)
+        fonts.append({"filename": name, "family": family or os.path.splitext(name)[0]})
+    return fonts
+
+
+def selected_caption_font(filename: str | None) -> tuple[str, str | None, str | None]:
+    """Return (ASS family name, fonts directory, font file or None for the default face)."""
+    safe_name = os.path.basename((filename or "").strip())
+    if safe_name and safe_name.lower().endswith((".ttf", ".otf", ".ttc")):
+        path = os.path.join(caption_fonts_dir(), safe_name)
+        if os.path.isfile(path):
+            family, _ratio = read_font_face(path)
+            return family or os.path.splitext(safe_name)[0], caption_fonts_dir(), path
+    family, fonts_dir = resolve_caption_font()
+    return family, fonts_dir, None
+
+
+def caption_font_size(play_height: int, font_path: str | None, ktv: bool) -> int:
+    ratio = CAPTION_KTV_SIZE_RATIO if ktv else CAPTION_FONT_SIZE_RATIO
+    size = max(1, int(play_height * ratio))
+    if font_path:
+        _family, chosen_ratio = read_font_face(font_path)
+        reference_path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "msjh.ttc")
+        _reference_family, reference_ratio = read_font_face(reference_path) if os.path.isfile(reference_path) else (None, None)
+        if chosen_ratio and reference_ratio:
+            size = max(1, int(size * reference_ratio / chosen_ratio))
+    return size
+
+
 def resolve_caption_font() -> tuple[str, str | None]:
     """Return (ASS font name, fonts directory or None)."""
-    bundled = os.path.join(config.BASE_DIR, "assets", "fonts")
-    if os.path.isdir(bundled):
-        for name in sorted(os.listdir(bundled)):
-            if name.lower().endswith((".ttf", ".otf", ".ttc")):
-                return os.path.splitext(name)[0], bundled
-
     windows_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
     jhenghei = os.path.join(windows_fonts, "msjh.ttc")
     if os.path.isfile(jhenghei):
@@ -176,12 +310,16 @@ def write_youtube_style_ass(
     *,
     play_width: int,
     play_height: int,
+    font_name: str | None = None,
+    font_path: str | None = None,
+    ktv: bool = False,
 ) -> bool:
     cues = _collapse_rollups(_parse_vtt(vtt_path))
     if not cues:
         return False
-    font_name, _fonts_dir = resolve_caption_font()
-    font_size = max(1, int(play_height * CAPTION_FONT_SIZE_RATIO))
+    if not font_name:
+        font_name, _fonts_dir = resolve_caption_font()
+    font_size = caption_font_size(play_height, font_path, ktv)
     margin_v = max(16, int(play_height * CAPTION_MARGIN_RATIO))
     box_pad = max(6, int(play_height * CAPTION_BOX_PADDING_RATIO))
     back = f"&H{CAPTION_BOX_ALPHA}000000"
@@ -205,19 +343,27 @@ def write_youtube_style_ass(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     lines = [header]
-    for start, end, text in cues:
-        if end <= start:
+    for index, (start, end, text) in enumerate(cues):
+        if ktv and index + 1 < len(cues):
+            next_start, _next_end, next_text = cues[index + 1]
+            shown_until = next_start if next_start > start else end
+            shown_text = f"{text}\n{next_text}" if next_text else text
+        else:
+            shown_until = end
+            shown_text = text
+        if shown_until <= start or not shown_text.strip():
             continue
         lines.append(
-            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},YT,,0,0,0,,{_ass_text(text)}\n"
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(shown_until)},YT,,0,0,0,,{_ass_text(shown_text)}\n"
         )
     with open(ass_path, "w", encoding="utf-8-sig", newline="\n") as handle:
         handle.writelines(lines)
     return True
 
 
-def ffmpeg_subtitles_filter(ass_path: str) -> str:
-    _font_name, fonts_dir = resolve_caption_font()
+def ffmpeg_subtitles_filter(ass_path: str, fonts_dir: str | None = None) -> str:
+    if fonts_dir is None:
+        _font_name, fonts_dir = resolve_caption_font()
     filt = f"subtitles={_escape_filter_path(ass_path)}"
     if fonts_dir:
         filt += f":fontsdir={_escape_filter_path(fonts_dir)}"

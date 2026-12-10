@@ -7,3 +7,5 @@ aria2c
 .bun/
 .uv/
 .ffmpeg/
+assets/fonts/*
+!assets/fonts/.gitkeep

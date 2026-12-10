@@ -23,8 +23,10 @@ BILIBILI_OVERSEAS_HOSTS = (
     "cn-hk-eq-01-03.bilivideo.com",
 )
 BILIBILI_ARIA2_CONNECTIONS = 8
-BILIBILI_RANGE_PROBE_TIMEOUT = 12
-BILIBILI_RANGE_CHUNK_TIMEOUT = 120
+# How long a socket may sit with no bytes. A live CDN keeps sending, so a
+# dead host is dropped quickly instead of blocking the next node.
+BILIBILI_RANGE_PROBE_TIMEOUT = 8
+BILIBILI_RANGE_CHUNK_TIMEOUT = 15
 
 
 def clamp_playback_speed(speed: float) -> float:

@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import queue
 
 from fastapi import APIRouter
@@ -72,6 +73,8 @@ def process_route(body: ProcessRequest):
     tonemap_algorithm = hwaccel.normalize_tonemap_algorithm(body.tonemap_algorithm)
     embed_captions = bool(body.embed_captions)
     caption_lang = (body.caption_lang or "").strip()
+    caption_font = os.path.basename((body.caption_font or "").strip())
+    caption_ktv = bool(body.caption_ktv) and embed_captions
 
     cookie_content = (body.cookie_content or "").strip() or None
 
@@ -91,9 +94,9 @@ def process_route(body: ProcessRequest):
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     logger.info(
-        "api/process: format_id=%s ttl=%s compat=%s speed=%sx codec=%s mode=%s quality=%s crf=%s bitrate=%skbps scale_speed=%s tonemap_hdr=%s tonemap_algo=%s captions=%s lang=%s platform=%s cookie_used=%s",
+        "api/process: format_id=%s ttl=%s compat=%s speed=%sx codec=%s mode=%s quality=%s crf=%s bitrate=%skbps scale_speed=%s tonemap_hdr=%s tonemap_algo=%s captions=%s lang=%s font=%s ktv=%s platform=%s cookie_used=%s",
         format_id, ttl, compat_mode, playback_speed, output_codec, encode_mode, encode_quality, encode_crf, bitrate_kbps,
-        scale_bitrate_with_speed, tonemap_hdr, tonemap_algorithm, embed_captions, caption_lang, url_platform, bool(cookie_content),
+        scale_bitrate_with_speed, tonemap_hdr, tonemap_algorithm, embed_captions, caption_lang, caption_font, caption_ktv, url_platform, bool(cookie_content),
     )
 
     status = job_queue.queue_status()
@@ -128,6 +131,8 @@ def process_route(body: ProcessRequest):
         tonemap_algorithm=tonemap_algorithm,
         embed_captions=embed_captions,
         caption_lang=caption_lang,
+        caption_font=caption_font,
+        caption_ktv=caption_ktv,
         cookie_path=cookie_path,
     )
     if not job_id:

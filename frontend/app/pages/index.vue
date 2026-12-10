@@ -348,10 +348,16 @@ function onResultVideoLoad() {
               <div class="field-hint">{{ app.tonemapHdrHint }}</div>
             </div>
             <div v-if="app.captionTracks.length" class="field field-full">
-              <label class="compat-check">
-                <input type="checkbox" v-model="app.embedCaptions">
-                <span>嵌入 YouTube 字幕</span>
-              </label>
+              <div class="caption-toggle-row">
+                <label class="compat-check">
+                  <input type="checkbox" v-model="app.embedCaptions">
+                  <span>嵌入 YouTube 字幕</span>
+                </label>
+                <label v-if="app.embedCaptions" class="compat-check">
+                  <input type="checkbox" v-model="app.captionKtv">
+                  <span>KTV</span>
+                </label>
+              </div>
               <div class="field-hint">{{ app.embedCaptionsHint }}</div>
               <select v-if="app.embedCaptions" v-model="app.captionLang">
                 <option
@@ -362,6 +368,19 @@ function onResultVideoLoad() {
                   {{ app.captionTrackLabel(track) }}
                 </option>
               </select>
+              <select v-if="app.embedCaptions" v-model="app.captionFont">
+                <option value="">微軟正黑體</option>
+                <option
+                  v-for="font in app.captionFonts"
+                  :key="font.filename"
+                  :value="font.filename"
+                >
+                  {{ font.family }}
+                </option>
+              </select>
+              <div v-if="app.embedCaptions && !app.captionFonts.length" class="field-hint">
+                其他字型放到伺服器的 assets/fonts
+              </div>
             </div>
           </div>
 

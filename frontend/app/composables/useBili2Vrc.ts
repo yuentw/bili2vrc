@@ -17,6 +17,34 @@ import {
 
 const FORMAT_PAGE_SIZE = 4
 const CAPTION_LANG_PREFERENCE = ['zh-Hant', 'zh-TW', 'zh-Hans', 'zh-CN', 'zh', 'en']
+const CAPTION_FONT_KEY = 'bili2vrchat_caption_font'
+
+type CaptionFontPrefs = { hant: string, hans: string, other: string }
+
+function captionFontGroup(lang: string): keyof CaptionFontPrefs {
+  const code = lang.toLowerCase()
+  if (code === 'zh-tw' || code === 'zh-hk' || code === 'zh-mo' || code.startsWith('zh-hant')) return 'hant'
+  if (code === 'zh-cn' || code === 'zh-sg' || code.startsWith('zh-hans')) return 'hans'
+  return 'other'
+}
+
+function readCaptionFontPrefs(): CaptionFontPrefs {
+  const empty = { hant: '', hans: '', other: '' }
+  if (!import.meta.client) return empty
+  const raw = localStorage.getItem(CAPTION_FONT_KEY)
+  if (!raw) return empty
+  if (!raw.startsWith('{')) return { hant: raw, hans: raw, other: raw }
+  try {
+    const parsed = JSON.parse(raw) as Partial<CaptionFontPrefs>
+    return {
+      hant: typeof parsed.hant === 'string' ? parsed.hant : '',
+      hans: typeof parsed.hans === 'string' ? parsed.hans : '',
+      other: typeof parsed.other === 'string' ? parsed.other : '',
+    }
+  } catch {
+    return empty
+  }
+}
 
 export interface CaptionTrack {
   lang: string
@@ -73,6 +101,37 @@ export function useBili2Vrc() {
   const embedCaptionsHint = '燒進畫面，播放時無法關閉。會重新編碼，不再保留原始編碼'
   const captionTracks = ref<CaptionTrack[]>([])
   const captionLang = ref('')
+  const captionFonts = ref<{ filename: string, family: string }[]>([])
+  const captionFont = ref('')
+  const captionKtv = ref(false)
+  const captionFontPrefs = ref<CaptionFontPrefs>(readCaptionFontPrefs())
+
+  async function loadCaptionFonts() {
+    try {
+      const response = await fetch('/api/caption-fonts')
+      if (!response.ok) return
+      const data = await response.json() as { fonts?: { filename: string, family: string }[] }
+      captionFonts.value = Array.isArray(data.fonts) ? data.fonts : []
+      if (captionFont.value && !captionFonts.value.some(font => font.filename === captionFont.value)) {
+        captionFont.value = ''
+      }
+    } catch {
+      captionFonts.value = []
+    }
+  }
+
+  watch(captionLang, (lang) => {
+    if (!lang) return
+    const filename = captionFontPrefs.value[captionFontGroup(lang)]
+    if (captionFont.value !== filename) captionFont.value = filename
+  })
+
+  watch(captionFont, (filename) => {
+    if (!import.meta.client || !captionLang.value) return
+    const group = captionFontGroup(captionLang.value)
+    captionFontPrefs.value = { ...captionFontPrefs.value, [group]: filename }
+    localStorage.setItem(CAPTION_FONT_KEY, JSON.stringify(captionFontPrefs.value))
+  })
   const tonemapAlgorithm = ref('mobius')
   const tonemapAlgorithmOptions = [
     { value: 'mobius', label: 'Mobius（預設）' },
@@ -499,6 +558,7 @@ export function useBili2Vrc() {
       captionTracks.value = Array.isArray(data.captions) ? data.captions : []
       captionLang.value = pickCaptionLang(captionTracks.value)
       if (!captionTracks.value.length) embedCaptions.value = false
+      if (captionTracks.value.length) loadCaptionFonts()
       const formats = data.formats || []
       if (!formats.length) {
         resetFormatTable('未找到可用格式')
@@ -621,6 +681,8 @@ export function useBili2Vrc() {
             tonemap_algorithm: tonemapAlgorithm.value || 'mobius',
             embed_captions: Boolean(embedCaptions.value && captionTracks.value.length),
             caption_lang: captionLang.value,
+            caption_font: captionFont.value,
+            caption_ktv: Boolean(embedCaptions.value && captionKtv.value),
           }),
         ),
       })
@@ -810,6 +872,9 @@ export function useBili2Vrc() {
     embedCaptionsHint,
     captionTracks,
     captionLang,
+    captionFonts,
+    captionFont,
+    captionKtv,
     captionTrackLabel,
     selectedIsHdr,
     effectiveOutputCodec,

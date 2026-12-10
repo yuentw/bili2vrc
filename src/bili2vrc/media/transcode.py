@@ -94,6 +94,7 @@ def transcode_video(
     tonemap_hdr: bool = False,
     tonemap_algorithm: str | None = None,
     subtitle_path: str | None = None,
+    subtitle_fonts_dir: str | None = None,
     cancel_event: threading.Event | None = None,
     register_proc=None,
 ) -> bool:
@@ -141,7 +142,7 @@ def transcode_video(
         encode_crf=encode_crf,
         tonemap_hdr=tonemap_hdr,
         tonemap_algorithm=tonemap_algorithm,
-        subtitle_filter=ffmpeg_subtitles_filter(subtitle_path) if subtitle_path else None,
+        subtitle_filter=ffmpeg_subtitles_filter(subtitle_path, subtitle_fonts_dir) if subtitle_path else None,
         cancel_event=cancel_event,
         register_proc=register_proc,
     )

@@ -557,6 +557,7 @@
     .field select:focus { border-color: var(--accent); }
     .field input:not([type="checkbox"])::placeholder { color: var(--muted); }
     .field select option { background: var(--surface2); }
+    .field select + select { margin-top: 8px; }
 
     /* ── Action bar — between speed & output mode ── */
     .action-bar {
@@ -833,6 +834,15 @@
       border-top: 1px dashed var(--border);
     }
 
+    .caption-toggle-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px 24px;
+      align-items: flex-start;
+    }
+    .caption-toggle-row .compat-check {
+      flex: 0 1 auto;
+    }
     .field label.compat-check {
       display: flex;
       align-items: flex-start;

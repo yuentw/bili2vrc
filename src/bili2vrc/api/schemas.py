@@ -23,6 +23,8 @@ class ProcessRequest(BaseModel):
     tonemap_algorithm: str | None = None
     embed_captions: bool = False
     caption_lang: str = ""
+    caption_font: str = ""
+    caption_ktv: bool = False
     cookie_content: str | None = None
 
 

@@ -39,6 +39,8 @@ class QueuedJob:
     tonemap_algorithm: str = "mobius"
     embed_captions: bool = False
     caption_lang: str = ""
+    caption_font: str = ""
+    caption_ktv: bool = False
     cookie_path: str | None = None
 
 
@@ -93,6 +95,8 @@ class JobQueue:
         tonemap_algorithm: str,
         embed_captions: bool,
         caption_lang: str,
+        caption_font: str,
+        caption_ktv: bool,
         cookie_path: str | None,
     ) -> str | None:
         with self._lock:
@@ -119,6 +123,8 @@ class JobQueue:
                 tonemap_algorithm=tonemap_algorithm,
                 embed_captions=embed_captions,
                 caption_lang=caption_lang,
+                caption_font=caption_font,
+                caption_ktv=caption_ktv,
                 cookie_path=cookie_path,
             )
             self._jobs_by_id[job_id] = job
@@ -206,6 +212,8 @@ class JobQueue:
                     job.tonemap_algorithm,
                     job.embed_captions,
                     job.caption_lang,
+                    job.caption_font,
+                    job.caption_ktv,
                     job.cookie_path,
                     job.job_id,
                     cancel_event,

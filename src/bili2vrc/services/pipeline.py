@@ -30,6 +30,7 @@ from bili2vrc.media.captions import (
     ffmpeg_has_subtitles_filter,
     is_caption_lang,
     probe_video_size,
+    selected_caption_font,
     write_youtube_style_ass,
 )
 from bili2vrc.media.mp4 import apply_faststart, verify_mp4
@@ -59,6 +60,8 @@ def run_process(
     tonemap_algorithm: str,
     embed_captions: bool,
     caption_lang: str,
+    caption_font: str,
+    caption_ktv: bool,
     cookie_path: str | None,
     job_id: str,
     cancel_event: threading.Event,
@@ -95,10 +98,10 @@ def run_process(
 
     try:
         logger.info(
-            "process start: job=%s url=%s format_id=%s ttl=%s compat=%s speed=%sx mode=%s quality=%s bitrate=%skbps scale_speed=%s tonemap_hdr=%s tonemap_algo=%s captions=%s lang=%s",
+            "process start: job=%s url=%s format_id=%s ttl=%s compat=%s speed=%sx mode=%s quality=%s bitrate=%skbps scale_speed=%s tonemap_hdr=%s tonemap_algo=%s captions=%s lang=%s font=%s ktv=%s",
             job_id, url, format_id, ttl, compat_mode, clamp_playback_speed(playback_speed),
             encode_mode, encode_quality, bitrate_kbps, scale_bitrate_with_speed, tonemap_hdr, tonemap_algorithm,
-            embed_captions, caption_lang,
+            embed_captions, caption_lang, caption_font, caption_ktv,
         )
         if abort_if_cancelled():
             return
@@ -571,6 +574,7 @@ def run_process(
             return
 
         caption_ass = None
+        caption_fonts_dir = None
         burn_captions = bool(embed_captions)
         if burn_captions and detect_platform(url) != "youtube":
             emit("captions", "非 YouTube，略過字幕")
@@ -599,15 +603,28 @@ def run_process(
                 return
             play_width, play_height = probe_video_size(output_path)
             caption_ass = os.path.join(caption_dir, "captions.ass")
+            font_name, caption_fonts_dir, font_path = selected_caption_font(caption_font)
+            if (caption_font or "").strip() and font_path is None:
+                logger.warning("caption font missing, using default: %s", caption_font)
             if not write_youtube_style_ass(
                 vtt_path,
                 caption_ass,
                 play_width=play_width,
                 play_height=play_height,
+                font_name=font_name,
+                font_path=font_path,
+                ktv=bool(caption_ktv),
             ):
                 emit_error("字幕是空的，未上傳")
                 return
-            emit("captions", "字幕已套用 YouTube 樣式，將燒進畫面")
+            if caption_ktv and font_path:
+                emit("captions", f"KTV 字幕（{font_name}），將燒進畫面")
+            elif caption_ktv:
+                emit("captions", "KTV 字幕，將同時顯示下一句")
+            elif font_path:
+                emit("captions", f"字幕字型 {font_name}，將燒進畫面")
+            else:
+                emit("captions", "字幕已套用 YouTube 樣式，將燒進畫面")
 
         speed = clamp_playback_speed(playback_speed)
         effective_codec = config.normalize_output_codec(output_codec, compat_mode=compat_mode)
@@ -669,6 +686,7 @@ def run_process(
                 tonemap_hdr=tonemap_hdr,
                 tonemap_algorithm=tonemap_algorithm,
                 subtitle_path=caption_ass,
+                subtitle_fonts_dir=caption_fonts_dir,
                 cancel_event=cancel_event,
                 register_proc=register_proc,
             )
