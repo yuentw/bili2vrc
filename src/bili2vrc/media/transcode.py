@@ -93,6 +93,7 @@ def transcode_video(
     scale_bitrate_with_speed: bool = True,
     tonemap_hdr: bool = False,
     tonemap_algorithm: str | None = None,
+    audio_src: str | None = None,
     subtitle_path: str | None = None,
     subtitle_fonts_dir: str | None = None,
     cancel_event: threading.Event | None = None,
@@ -120,7 +121,7 @@ def transcode_video(
             "bitrate speed scale skipped: %skbps (codec=%s mode=%s quality=%s)",
             base_bitrate, codec, mode, quality,
         )
-    has_audio = probe_has_audio(src)
+    has_audio = audio_src is not None or probe_has_audio(src)
     source_fps = hwaccel.probe_video_fps(src)
     step = "stretch" if abs(speed - 1.0) > 1e-6 else "reencode"
     encoders_to_try = hwaccel.get_encoders_to_try(codec)
@@ -133,6 +134,7 @@ def transcode_video(
         codec_label=codec_label,
         speed=speed,
         has_audio=has_audio,
+        audio_src=audio_src,
         source_fps=source_fps,
         step=step,
         encoders=encoders_to_try,
@@ -167,6 +169,7 @@ def _transcode_video_try(
     codec_label: str,
     speed: float,
     has_audio: bool,
+    audio_src: str | None,
     source_fps: float,
     step: str,
     encoders: list,
@@ -216,15 +219,18 @@ def _transcode_video_try(
             "-i", src,
         ]
 
+        if audio_src:
+            cmd += ["-i", audio_src]
+        audio_map = "1:a:0" if audio_src else "0:a:0"
         speed_changed = abs(speed - 1.0) > 1e-6
         if has_audio and speed_changed:
             filter_graph = (
                 f"[0:v]{video_filter}[v];"
-                f"[0:a:0]{_build_atempo_filter(speed)}[a]"
+                f"[{audio_map}]{_build_atempo_filter(speed)}[a]"
             )
             cmd += ["-filter_complex", filter_graph, "-map", "[v]", "-map", "[a]"]
         elif has_audio:
-            cmd += ["-vf", video_filter, "-map", "0:v:0", "-map", "0:a:0?"]
+            cmd += ["-vf", video_filter, "-map", "0:v:0", "-map", audio_map]
         else:
             cmd += ["-vf", video_filter, "-an"]
 

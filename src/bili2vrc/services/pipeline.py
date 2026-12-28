@@ -1,16 +1,15 @@
 """Download → transcode → R2 upload pipeline (runs in background thread)."""
 
-import concurrent.futures
 import logging
 import os
 import queue
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
-import urllib.error
+import time
 import urllib.parse
-import urllib.request
 
 from bili2vrc import config
 from bili2vrc.constants import (
@@ -18,11 +17,10 @@ from bili2vrc.constants import (
     BILIBILI_CDN_ATTEMPTS,
     BILIBILI_MAINLAND_HOSTS,
     BILIBILI_OVERSEAS_HOSTS,
-    BILIBILI_RANGE_CHUNK_TIMEOUT,
-    BILIBILI_RANGE_PROBE_TIMEOUT,
     clamp_playback_speed,
 )
 from bili2vrc.download.cookies import get_cookie_args
+from bili2vrc.download.ranges import download_direct
 from bili2vrc.download.ytdlp import get_aria2c_cmd, get_ytdlp_js_args, should_use_aria2c
 from bili2vrc.encoding import hwaccel
 from bili2vrc.media.captions import (
@@ -69,10 +67,17 @@ def run_process(
 ) -> None:
     """在子執行緒中執行；用 event_queue 回傳進度事件"""
 
-    output_path = None
-    video_piece = None
-    audio_piece = None
-    caption_dir = None
+    workspace = None
+    started = stage_start = time.perf_counter()
+    stage = "setup"
+    durations: dict[str, float] = {}
+
+    def start_stage(name: str) -> None:
+        nonlocal stage, stage_start
+        now = time.perf_counter()
+        durations[stage] = durations.get(stage, 0.0) + now - stage_start
+        stage, stage_start = name, now
+
     register_proc = process_controller.register_proc
 
     def emit(step: str, message: str, **extra):
@@ -96,6 +101,21 @@ def run_process(
             return True
         return False
 
+    def merge_original(video: str, audio: str | None, dst: str) -> bool:
+        start_stage("merge")
+        emit("merge", "合併音訊與影像...")
+        cmd = ["ffmpeg", "-y", "-i", video]
+        if audio:
+            cmd += ["-i", audio, "-map", "0:v:0", "-map", "1:a:0"]
+        cmd += ["-c", "copy", "-movflags", "+faststart", dst]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if result.returncode == 0 and os.path.isfile(dst):
+            return True
+        logger.error("bilibili merge failed: %s", (result.stderr or "")[-500:])
+        return False
+
     try:
         logger.info(
             "process start: job=%s url=%s format_id=%s ttl=%s compat=%s speed=%sx mode=%s quality=%s bitrate=%skbps scale_speed=%s tonemap_hdr=%s tonemap_algo=%s captions=%s lang=%s font=%s ktv=%s",
@@ -106,49 +126,22 @@ def run_process(
         if abort_if_cancelled():
             return
 
-        emit("info", "取得影片資訊...")
+        # Local paths are independent of the media ID returned during download.
+        workspace = tempfile.mkdtemp(prefix="job-", dir=config.TEMP_DIR)
+        output_path = os.path.join(workspace, "source.mp4")
+        video_id = job_id
         cookie_args = get_cookie_args(cookie_path)
+        start_stage("download")
 
-        id_cmd = ["yt-dlp", "--get-id", "--no-playlist", *get_ytdlp_js_args(), *cookie_args, url]
-        id_result = subprocess.run(
-            id_cmd, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=30,
-        )
-        if abort_if_cancelled():
-            return
-        video_id = id_result.stdout.strip() or "video"
-        video_id = re.sub(r'[\\/:*?"<>|]', "_", video_id)
-
-        output_path = os.path.join(config.TEMP_DIR, f"{video_id}.mp4")
-        logger.info("video_id=%s output=%s", video_id, output_path)
-
-        def remove_download_leftovers(keep_finished: bool) -> None:
-            for name in os.listdir(config.TEMP_DIR):
-                if not name.startswith(video_id):
-                    continue
-                fragment_path = os.path.join(config.TEMP_DIR, name)
-                if name.endswith(".aria2"):
-                    try:
-                        os.remove(fragment_path[: -len(".aria2")])
-                    except OSError:
-                        pass
-                incomplete = (
-                    name == os.path.basename(output_path)
-                    or name.endswith((".part", ".ytdl", ".tmp", ".aria2"))
-                    or os.path.isfile(fragment_path + ".aria2")
-                )
-                if keep_finished and not incomplete:
-                    try:
-                        if os.path.getsize(fragment_path) > 0:
-                            continue
-                    except OSError:
-                        pass
-                try:
-                    os.remove(fragment_path)
-                except OSError:
-                    pass
+        def download_progress(percent: int) -> None:
+            event_queue.put({
+                "type": "status",
+                "step": "download",
+                "message": f"下載中  {percent}%",
+            })
 
         def stream_ytdlp(cmd: list[str]) -> tuple[int, str]:
+            nonlocal video_id
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -165,6 +158,9 @@ def run_process(
                     return -1, ""
                 line = line.strip()
                 if not line:
+                    continue
+                if line.startswith("bili2vrc-id="):
+                    video_id = line.partition("=")[2] or job_id
                     continue
                 logger.info("yt-dlp: %s", line)
                 if "[download]" in line and "%" in line:
@@ -196,7 +192,7 @@ def run_process(
                     or "WARNING" in line
                     or "Retry" in line
                 ):
-                    if "Error" in line or "WARNING" in line:
+                    if "Error" in line or "ERROR" in line or "WARNING" in line:
                         problem = line
                     event_queue.put({
                         "type": "status",
@@ -207,8 +203,6 @@ def run_process(
             if cancelled():
                 return -1, ""
             return proc.returncode or 0, problem
-
-        remove_download_leftovers(False)
 
         is_bilibili = detect_platform(url) == "bilibili"
         use_aria2 = should_use_aria2c(url) and not is_bilibili
@@ -223,13 +217,23 @@ def run_process(
         else:
             emit("download", "開始下載...")
 
-        downloaded = False
+        speed = clamp_playback_speed(playback_speed)
+        effective_codec = config.normalize_output_codec(output_codec, compat_mode=compat_mode)
+        needs_transcode = (
+            compat_mode
+            or abs(speed - 1.0) > 1e-6
+            or effective_codec in ("av1", "h265")
+            or tonemap_hdr
+        )
+        direct_source = False
+        video_piece = os.path.join(workspace, "video.mp4")
+        audio_input = None
+        audio_piece = os.path.join(workspace, "audio.m4a")
         if is_bilibili:
             page_referer = url if "bilibili.com" in url else "https://www.bilibili.com/"
-            video_piece = os.path.join(config.TEMP_DIR, f"{video_id}.video.mp4")
-            audio_piece = os.path.join(config.TEMP_DIR, f"{video_id}.audio.m4a")
+            start_stage("resolve")
             resolve_cmd = [
-                "yt-dlp", "-g",
+                "yt-dlp", "--get-id", "-g",
                 "-f", f"{format_id}+bestaudio[ext=m4a]/bestaudio",
                 "--no-playlist",
                 *get_ytdlp_js_args(),
@@ -246,6 +250,10 @@ def run_process(
                 logger.warning("bilibili url resolve failed: %s", exc)
             direct_urls = []
             if resolve_result is not None and resolve_result.returncode == 0:
+                # --get-id and -g share a single extraction, with the ID first.
+                first_line = resolve_result.stdout.partition("\n")[0].strip()
+                if first_line and not first_line.startswith("http"):
+                    video_id = first_line
                 direct_urls = [
                     line.strip() for line in resolve_result.stdout.splitlines()
                     if line.strip().startswith("http")
@@ -293,119 +301,7 @@ def run_process(
                 else:
                     host_candidates = [None]
 
-            def download_direct(target_url: str, dest: str) -> tuple[int, str]:
-                # aria2c's first request has no Range, so these CDNs never answer
-                # and it stays at 0B with one connection. Ask for the length with
-                # Range first, then fetch each slice.
-                request_headers = {
-                    "Referer": page_referer,
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/131.0.0.0 Safari/537.36"
-                    ),
-                }
-                probe_request = urllib.request.Request(
-                    target_url,
-                    headers={**request_headers, "Range": "bytes=0-0"},
-                )
-                try:
-                    with urllib.request.urlopen(probe_request, timeout=BILIBILI_RANGE_PROBE_TIMEOUT) as probe_response:
-                        content_range = probe_response.headers.get("Content-Range") or ""
-                        probe_response.read(1)
-                except urllib.error.HTTPError as exc:
-                    return exc.code, f"HTTP Error {exc.code}: {exc.reason}"
-                except Exception as exc:
-                    return 1, f"HTTP Error timeout: {exc}"
-
-                total_text = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
-                if not total_text.isdigit():
-                    return 1, "HTTP Error 567: no content range"
-                total_bytes = int(total_text)
-                if total_bytes <= 0:
-                    return 1, "HTTP Error 567: empty file"
-
-                marker_path = dest + ".aria2"
-                try:
-                    with open(marker_path, "wb") as marker_file:
-                        marker_file.write(b"")
-                    with open(dest, "wb") as dest_file:
-                        if total_bytes > 1:
-                            dest_file.seek(total_bytes - 1)
-                            dest_file.write(b"\0")
-                except OSError as exc:
-                    return 1, str(exc)
-
-                connection_count = min(BILIBILI_ARIA2_CONNECTIONS, total_bytes)
-                chunk_size = (total_bytes + connection_count - 1) // connection_count
-                byte_ranges: list[tuple[int, int]] = []
-                cursor = 0
-                while cursor < total_bytes:
-                    end_byte = min(total_bytes - 1, cursor + chunk_size - 1)
-                    byte_ranges.append((cursor, end_byte))
-                    cursor = end_byte + 1
-
-                received_bytes = 0
-                last_percent = -1
-                received_lock = threading.Lock()
-                chunk_errors: list[str] = []
-
-                def fetch_chunk(byte_range: tuple[int, int]) -> None:
-                    nonlocal received_bytes, last_percent
-                    if chunk_errors or cancelled():
-                        return
-                    start_byte, chunk_end = byte_range
-                    chunk_request = urllib.request.Request(
-                        target_url,
-                        headers={**request_headers, "Range": f"bytes={start_byte}-{chunk_end}"},
-                    )
-                    try:
-                        with urllib.request.urlopen(chunk_request, timeout=BILIBILI_RANGE_CHUNK_TIMEOUT) as chunk_response:
-                            payload = chunk_response.read()
-                    except urllib.error.HTTPError as exc:
-                        chunk_errors.append(f"HTTP Error {exc.code}: {exc.reason}")
-                        return
-                    except Exception as exc:
-                        chunk_errors.append(f"HTTP Error timeout: {exc}")
-                        return
-                    expected_bytes = chunk_end - start_byte + 1
-                    if len(payload) != expected_bytes:
-                        chunk_errors.append(f"HTTP Error 567: short read {len(payload)}/{expected_bytes}")
-                        return
-                    with open(dest, "r+b") as dest_file:
-                        dest_file.seek(start_byte)
-                        dest_file.write(payload)
-                    with received_lock:
-                        received_bytes += len(payload)
-                        percent = int(received_bytes * 100 / total_bytes)
-                        if percent != last_percent:
-                            last_percent = percent
-                            event_queue.put({
-                                "type": "status",
-                                "step": "download",
-                                "message": f"下載中  {percent}%",
-                            })
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=connection_count) as pool:
-                    concurrent.futures.wait([
-                        pool.submit(fetch_chunk, byte_range) for byte_range in byte_ranges
-                    ])
-
-                if cancelled():
-                    return -1, ""
-                if chunk_errors:
-                    for leftover in (dest, marker_path):
-                        try:
-                            os.remove(leftover)
-                        except OSError:
-                            pass
-                    return 1, chunk_errors[0]
-                try:
-                    os.remove(marker_path)
-                except OSError:
-                    pass
-                return 0, ""
-
+            start_stage("download")
             for host_index, host in enumerate(host_candidates, start=1):
                 if cancelled():
                     emit_error("已取消")
@@ -420,7 +316,6 @@ def run_process(
                     "bilibili cdn host %s/%s %s",
                     host_index, len(host_candidates), host or original_host,
                 )
-                remove_download_leftovers(True)
 
                 pieces = [(direct_urls[0], video_piece)]
                 if len(direct_urls) > 1:
@@ -428,14 +323,13 @@ def run_process(
                 piece_failed = False
                 cdn_rejected = False
                 for raw_url, dest in pieces:
-                    if (
-                        os.path.isfile(dest)
-                        and os.path.getsize(dest) > 0
-                        and not os.path.isfile(dest + ".aria2")
-                    ):
+                    if os.path.isfile(dest):
                         emit("download", "找到暫存檔，略過下載")
                         continue
-                    exit_code, piece_problem = download_direct(with_host(raw_url, host), dest)
+                    exit_code, piece_problem = download_direct(
+                        with_host(raw_url, host), dest, referer=page_referer,
+                        cancelled=cancelled, progress=download_progress,
+                    )
                     if exit_code == -1:
                         emit_error("已取消")
                         return
@@ -454,39 +348,20 @@ def run_process(
                         continue
                     break
 
-                emit("merge", "合併音訊與影像...")
-                if len(direct_urls) > 1:
-                    merge = subprocess.run(
-                        [
-                            "ffmpeg", "-y", "-i", video_piece, "-i", audio_piece,
-                            "-c", "copy", "-map", "0:v:0", "-map", "1:a:0",
-                            "-movflags", "+faststart", output_path,
-                        ],
-                        capture_output=True, text=True,
-                        encoding="utf-8", errors="replace",
-                    )
+                if abort_if_cancelled():
+                    return
+                if needs_transcode:
+                    # Feed separate tracks directly to FFmpeg. Remux only on fallback.
+                    audio_input = audio_piece if len(direct_urls) > 1 else None
                 else:
-                    merge = subprocess.run(
-                        [
-                            "ffmpeg", "-y", "-i", video_piece,
-                            "-c", "copy", "-movflags", "+faststart", output_path,
-                        ],
-                        capture_output=True, text=True,
-                        encoding="utf-8", errors="replace",
-                    )
-                if merge.returncode == 0 and os.path.isfile(output_path):
-                    for piece_path in (video_piece, audio_piece):
-                        if os.path.isfile(piece_path):
-                            try:
-                                os.remove(piece_path)
-                            except OSError:
-                                pass
-                    downloaded = True
-                    break
-                logger.error("bilibili merge failed: %s", (merge.stderr or "")[-500:])
+                    audio = audio_piece if len(direct_urls) > 1 else None
+                    if not merge_original(video_piece, audio, output_path):
+                        break
+                direct_source = True
                 break
 
-        if not downloaded:
+        if not direct_source:
+            start_stage("download")
             # A rejected Bilibili host keeps failing on the same URL. Fail that
             # attempt quickly, then extract again so the next host can be used.
             dl_cmd = [
@@ -494,7 +369,8 @@ def run_process(
                 "-f", f"{format_id}+bestaudio[ext=m4a]/bestaudio",
                 "--merge-output-format", "mp4",
                 "--no-playlist",
-                "--newline",
+                "--newline", "--no-quiet", "--no-simulate",
+                "--print", "video:bili2vrc-id=%(id)s",
                 *get_ytdlp_js_args(),
                 "--retries", "1" if is_bilibili else "15",
                 "--fragment-retries", "1" if is_bilibili else "15",
@@ -531,7 +407,11 @@ def run_process(
                         "download",
                         f"B 站 CDN 拒絕，重新取得位址（{attempt}/{cdn_attempts}）...",
                     )
-                remove_download_leftovers(True)
+                # Keep completed tracks across retries but never accept a failed merge.
+                for name in os.listdir(workspace):
+                    path = os.path.join(workspace, name)
+                    if path == output_path or name.endswith((".part", ".ytdl", ".tmp")):
+                        os.remove(path)
                 attempt_cmd = list(dl_cmd)
                 if is_bilibili and attempt > 1:
                     attempt_cmd += ["--no-overwrites"]
@@ -543,8 +423,8 @@ def run_process(
                     break
                 cdn_rejected = "403" in last_problem or "567" in last_problem
                 logger.error(
-                    "download failed: exit=%s video_id=%s attempt=%s/%s detail=%s",
-                    exit_code, video_id, attempt, cdn_attempts, last_problem,
+                    "download failed: exit=%s job=%s attempt=%s/%s detail=%s",
+                    exit_code, job_id, attempt, cdn_attempts, last_problem,
                 )
                 if is_bilibili and cdn_rejected and attempt < cdn_attempts:
                     continue
@@ -554,18 +434,22 @@ def run_process(
                     emit_error("yt-dlp 下載失敗，請檢查網址或 cookie")
                 return
 
-        if not os.path.isfile(output_path):
+        source_path = video_piece if direct_source and needs_transcode else output_path
+        if not os.path.isfile(source_path):
             emit_error("下載完成但找不到輸出檔案")
             return
 
-        file_size = os.path.getsize(output_path)
+        file_size = os.path.getsize(source_path)
+        if audio_input:
+            file_size += os.path.getsize(audio_input)
         emit("download", f"下載完成  ({format_size(file_size)})")
 
         if abort_if_cancelled():
             return
 
+        start_stage("verify")
         emit("verify", "驗證影片完整性...")
-        verify_ok, verify_msg = verify_mp4(output_path)
+        verify_ok, verify_msg = verify_mp4(source_path)
         emit("verify", verify_msg)
         if not verify_ok:
             logger.warning("verify failed: %s", verify_msg)
@@ -580,6 +464,7 @@ def run_process(
             emit("captions", "非 YouTube，略過字幕")
             burn_captions = False
         if burn_captions:
+            start_stage("captions")
             lang = (caption_lang or "").strip()
             if not is_caption_lang(lang):
                 emit_error("字幕語言無效，未上傳")
@@ -588,7 +473,7 @@ def run_process(
                 emit_error("ffmpeg 沒有 subtitles 濾鏡，無法燒錄字幕，未上傳")
                 return
             emit("captions", f"下載字幕（{lang}）...")
-            caption_dir = os.path.join(config.TEMP_DIR, f"{video_id}_caps")
+            caption_dir = os.path.join(workspace, "captions")
             vtt_path = download_caption_vtt(
                 url,
                 lang,
@@ -601,7 +486,7 @@ def run_process(
             if not vtt_path:
                 emit_error("找不到這條字幕，未上傳")
                 return
-            play_width, play_height = probe_video_size(output_path)
+            play_width, play_height = probe_video_size(source_path)
             caption_ass = os.path.join(caption_dir, "captions.ass")
             font_name, caption_fonts_dir, font_path = selected_caption_font(caption_font)
             if (caption_font or "").strip() and font_path is None:
@@ -626,17 +511,8 @@ def run_process(
             else:
                 emit("captions", "字幕已套用 YouTube 樣式，將燒進畫面")
 
-        speed = clamp_playback_speed(playback_speed)
-        effective_codec = config.normalize_output_codec(output_codec, compat_mode=compat_mode)
-        needs_transcode = (
-            compat_mode
-            or abs(speed - 1.0) > 1e-6
-            or effective_codec in ("av1", "h265")
-            or tonemap_hdr
-            or bool(caption_ass)
-        )
-
-        if needs_transcode:
+        if needs_transcode or caption_ass:
+            start_stage("transcode")
             tonemap_note = " + HDR→SDR" if tonemap_hdr else ""
             if compat_mode and abs(speed - 1.0) > 1e-6:
                 emit("reencode", f"VRChat 相容模式 + 時間拉伸 {speed}x{tonemap_note}...")
@@ -671,9 +547,9 @@ def run_process(
                 suffix = f"_{effective_codec}_sub.mp4"
             else:
                 suffix = f"_{effective_codec}.mp4"
-            out_path = output_path.replace(".mp4", suffix)
+            out_path = os.path.join(workspace, "source" + suffix)
             ok = transcode_video(
-                output_path,
+                source_path,
                 out_path,
                 emit,
                 output_codec=effective_codec,
@@ -685,6 +561,7 @@ def run_process(
                 scale_bitrate_with_speed=scale_bitrate_with_speed,
                 tonemap_hdr=tonemap_hdr,
                 tonemap_algorithm=tonemap_algorithm,
+                audio_src=audio_input,
                 subtitle_path=caption_ass,
                 subtitle_fonts_dir=caption_fonts_dir,
                 cancel_event=cancel_event,
@@ -694,7 +571,6 @@ def run_process(
                 emit_error("已取消")
                 return
             if ok:
-                os.remove(output_path)
                 output_path = out_path
                 file_size = os.path.getsize(output_path)
                 done_step = "stretch" if abs(speed - 1.0) > 1e-6 and not compat_mode else "reencode"
@@ -708,13 +584,17 @@ def run_process(
                     logger.error("speed stretch failed; abort upload")
                     emit_error("時間拉伸失敗（未套用倍速）。請重試，或改選 H264 輸出模式再試")
                     return
+                if direct_source and not merge_original(source_path, audio_input, output_path):
+                    emit_error("原始音訊與影像合併失敗，未上傳")
+                    return
                 fail_msg = "⚠ 處理失敗，使用原始檔案上傳"
                 logger.warning("transcode fallback to original: %s", output_path)
                 emit("reencode" if compat_mode else "stretch", fail_msg)
-        else:
+        elif not direct_source:
+            start_stage("faststart")
             logger.info("faststart: %s", os.path.basename(output_path))
             emit("faststart", "準備頁面播放 (faststart)...")
-            fs_path = output_path.replace(".mp4", "_fs.mp4")
+            fs_path = os.path.join(workspace, "source_fs.mp4")
             if apply_faststart(output_path, fs_path):
                 os.remove(output_path)
                 output_path = fs_path
@@ -726,10 +606,20 @@ def run_process(
         if abort_if_cancelled():
             return
 
+        # Release intermediate tracks before the network upload.
+        for path in {source_path, video_piece, audio_piece}:
+            if path and path != output_path and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    logger.debug("defer temp cleanup: %s", path)
+        start_stage("upload")
+        file_size = os.path.getsize(output_path)
         emit("presign", "準備 R2 上傳...")
 
         safe_key = key_phrase.strip() if key_phrase else ""
-        filename_encoded = urllib.parse.quote(os.path.basename(output_path))
+        filename = video_id + os.path.basename(output_path).removeprefix("source")
+        filename_encoded = urllib.parse.quote(filename, safe="")
 
         try:
             r2_key, key_err = r2.resolve_object_key(safe_key)
@@ -783,25 +673,20 @@ def run_process(
         emit_error(f"意外錯誤：{exc}")
 
     finally:
-        for piece_path in (output_path, video_piece, audio_piece):
-            if not piece_path:
-                continue
-            for suffix in ("", ".part", ".ytdl", ".aria2", ".tmp"):
-                leftover = piece_path + suffix
-                if not os.path.isfile(leftover):
-                    continue
-                try:
-                    os.remove(leftover)
-                    logger.debug("temp removed: %s", leftover)
-                except Exception as exc:
-                    logger.warning("temp cleanup failed: %s (%s)", leftover, exc)
+        start_stage("cleanup")
+        if workspace:
+            shutil.rmtree(workspace, ignore_errors=True)
         if cookie_path and os.path.isfile(cookie_path):
             try:
                 os.remove(cookie_path)
                 logger.debug("cookie temp removed: %s", cookie_path)
             except Exception as exc:
                 logger.warning("cookie temp cleanup failed: %s (%s)", cookie_path, exc)
-        if caption_dir and os.path.isdir(caption_dir):
-            shutil.rmtree(caption_dir, ignore_errors=True)
+        start_stage("finished")
+        logger.info(
+            "timings job=%s %s total=%.3fs", job_id,
+            " ".join(f"{name}={seconds:.3f}s" for name, seconds in durations.items()),
+            stage_start - started,
+        )
         process_controller.clear(job_id)
         event_queue.put(None)
