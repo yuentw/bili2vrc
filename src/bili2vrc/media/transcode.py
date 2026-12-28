@@ -44,31 +44,30 @@ def _run_ffmpeg_transcode(
 ) -> tuple[bool, str]:
     logger.info("ffmpeg command: %s", " ".join(cmd))
     try:
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-        )
-        if register_proc:
-            register_proc(proc)
-        time_pat = re.compile(r"time=(\d+:\d+:\d+\.\d+)")
-        tail: list[str] = []
-        for line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                return False, "cancelled"
-            line = line.rstrip()
-            if line:
-                tail.append(line)
-                if len(tail) > 40:
-                    tail = tail[-40:]
-            match = time_pat.search(line)
-            if match:
-                emit_fn(step, f"{emit_msg}  已處理 {match.group(1)}")
-        proc.wait()
+        ) as proc:
+            if register_proc:
+                register_proc(proc)
+            time_pat = re.compile(r"time=(\d+:\d+:\d+\.\d+)")
+            tail: list[str] = []
+            for line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    return False, "cancelled"
+                line = line.rstrip()
+                if line:
+                    tail.append(line)
+                    if len(tail) > 40:
+                        tail = tail[-40:]
+                match = time_pat.search(line)
+                if match:
+                    emit_fn(step, f"{emit_msg}  已處理 {match.group(1)}")
         if cancel_event and cancel_event.is_set():
             return False, "cancelled"
         if proc.returncode != 0:
@@ -94,6 +93,7 @@ def transcode_video(
     tonemap_hdr: bool = False,
     tonemap_algorithm: str | None = None,
     audio_src: str | None = None,
+    source_has_audio: bool | None = None,
     subtitle_path: str | None = None,
     subtitle_fonts_dir: str | None = None,
     cancel_event: threading.Event | None = None,
@@ -121,7 +121,9 @@ def transcode_video(
             "bitrate speed scale skipped: %skbps (codec=%s mode=%s quality=%s)",
             base_bitrate, codec, mode, quality,
         )
-    has_audio = audio_src is not None or probe_has_audio(src)
+    has_audio = audio_src is not None or (
+        source_has_audio if source_has_audio is not None else probe_has_audio(src)
+    )
     source_fps = hwaccel.probe_video_fps(src)
     step = "stretch" if abs(speed - 1.0) > 1e-6 else "reencode"
     encoders_to_try = hwaccel.get_encoders_to_try(codec)
