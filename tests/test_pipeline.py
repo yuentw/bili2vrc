@@ -70,6 +70,12 @@ class PipelineTests(unittest.TestCase):
             return original_run(cmd, *args, **kwargs)
 
         self.enterContext(patch.object(subprocess, "run", side_effect=run))
+        self.enterContext(patch.object(
+            pipeline.process_controller, "run",
+            side_effect=lambda cmd, timeout: subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            ),
+        ))
 
     def download(self, url, dest, **kwargs):
         shutil.copyfile(self.root / url.rsplit("/", 1)[-1], dest)
@@ -292,3 +298,35 @@ class PipelineTests(unittest.TestCase):
             events = self.process(youtube=True, captions=True)
         self.assertEqual(events[-1]["type"], "error")
         self.assertFalse(self.uploads)
+
+    def test_video_completion_immediately_announces_audio(self):
+        def download(url, dest, **kwargs):
+            result = self.download(url, dest)
+            kwargs["progress"](100)
+            return result
+
+        with patch.object(pipeline, "download_direct", side_effect=download):
+            events = self.process()
+        messages = [e.get("message", "") for e in events]
+        video = next(i for i, m in enumerate(messages) if "影像" in m and "100%" in m)
+        self.assertIn("音訊（2/2）", messages[video+1])
+        self.assertEqual(events[video+3]["step"], "verify")
+        self.check_output(2)
+
+    def test_two_consecutive_audio_stalls_use_backup(self):
+        attempts = []
+
+        def download(url, dest, **kwargs):
+            attempts.append(Path(dest).name)
+            if dest.endswith(".m4a"):
+                return 1, "HTTP Error timeout: CDN stalled"
+            return self.download(url, dest)
+
+        with (
+            patch.object(pipeline, "download_direct", side_effect=download),
+            patch.object(pipeline, "BILIBILI_MAINLAND_HOSTS", ("example.invalid", "b.invalid", "c.invalid")),
+        ):
+            self.assertEqual(self.process()[-1]["type"], "result")
+        self.assertEqual(attempts, ["video.mp4", "audio.m4a", "audio.m4a"])
+        self.assertEqual(len(self.downloads), 1)
+        self.check_output(2)

@@ -24,10 +24,11 @@ def _sse_events(event_queue: queue.Queue, job_id: str):
     yield f"data: {json.dumps(started, ensure_ascii=False)}\n\n"
     while True:
         try:
-            msg = event_queue.get(timeout=120)
+            msg = event_queue.get(timeout=10)
         except queue.Empty:
-            yield 'data: {"type":"error","message":"逾時，請重試"}\n\n'
-            break
+            # A quiet encoder or slow CDN is not an error. Preserve the job ID.
+            yield ": keep-alive\n\n"
+            continue
         if msg is None:
             break
         yield f"data: {json.dumps(msg, ensure_ascii=False)}\n\n"
@@ -86,13 +87,6 @@ def process_route(body: ProcessRequest):
         return JSONResponse({"error": cookie_error}, status_code=400)
 
     url_platform = detect_platform(url)
-    cookie_path = None
-    if cookie_content:
-        try:
-            cookie_path = write_cookie_temp_file(cookie_content)
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-
     logger.info(
         "api/process: format_id=%s ttl=%s compat=%s speed=%sx codec=%s mode=%s quality=%s crf=%s bitrate=%skbps scale_speed=%s tonemap_hdr=%s tonemap_algo=%s captions=%s lang=%s font=%s ktv=%s platform=%s cookie_used=%s",
         format_id, ttl, compat_mode, playback_speed, output_codec, encode_mode, encode_quality, encode_crf, bitrate_kbps,
@@ -111,6 +105,13 @@ def process_route(body: ProcessRequest):
             },
             status_code=429,
         )
+
+    cookie_path = None
+    if cookie_content:
+        try:
+            cookie_path = write_cookie_temp_file(cookie_content)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     event_queue: queue.Queue = queue.Queue()
     job_id = job_queue.enqueue(
@@ -136,6 +137,8 @@ def process_route(body: ProcessRequest):
         cookie_path=cookie_path,
     )
     if not job_id:
+        if cookie_path:
+            os.remove(cookie_path)
         status = job_queue.queue_status()
         return JSONResponse(
             {

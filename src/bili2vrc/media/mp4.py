@@ -4,6 +4,8 @@ import os
 import subprocess
 from dataclasses import dataclass
 
+from bili2vrc.services.process_controller import process_controller
+
 
 class MediaError(Exception):
     """A downloaded track or generated output is not usable."""
@@ -18,11 +20,11 @@ class MediaInfo:
 def inspect_media(filepath: str, *, audio_only: bool = False, require_audio: bool = False) -> MediaInfo:
     """Check container metadata and stream types without decoding the entire movie."""
     try:
-        result = subprocess.run(
+        result = process_controller.run(
             ["ffprobe", "-v", "error", "-of", "json", "-show_entries",
              "format=duration:stream=codec_type,codec_name,width,height,channels,duration"
              ":stream_disposition=attached_pic", filepath],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            timeout=60,
         )
         if result.returncode:
             raise MediaError("ffprobe 無法讀取檔案")
@@ -63,12 +65,12 @@ def verify_mp4(filepath: str) -> tuple[bool, str]:
 def apply_faststart(src: str, dst: str) -> bool:
     """ffmpeg -c copy -movflags +faststart"""
     try:
-        result = subprocess.run(
+        result = process_controller.run(
             ["ffmpeg", "-i", src,
              "-c", "copy",
              "-movflags", "+faststart",
              "-y", dst],
-            capture_output=True, timeout=300,
+            timeout=300,
         )
         return result.returncode == 0 and os.path.isfile(dst)
     except Exception:

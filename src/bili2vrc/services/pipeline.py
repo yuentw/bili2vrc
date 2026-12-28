@@ -86,7 +86,7 @@ def run_process(
 
     def emit_error(msg: str):
         logger.error("%s", msg)
-        event_queue.put({"type": "error", "message": msg})
+        event_queue.put({"type": "error", "message": "已取消" if cancelled() else msg})
 
     def emit_result(url_str: str):
         logger.info("result url=%s", url_str)
@@ -108,9 +108,11 @@ def run_process(
         if audio:
             cmd += ["-i", audio, "-map", "0:v:0", "-map", "1:a:0"]
         cmd += ["-c", "copy", "-movflags", "+faststart", dst]
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+        try:
+            result = process_controller.run(cmd, timeout=300)
+        except subprocess.TimeoutExpired:
+            logger.warning("bilibili merge timed out")
+            return False
         if result.returncode == 0 and os.path.isfile(dst):
             return True
         logger.error("bilibili merge failed: %s", (result.stderr or "")[-500:])
@@ -133,11 +135,11 @@ def run_process(
         cookie_args = get_cookie_args(cookie_path)
         start_stage("download")
 
-        def download_progress(percent: int) -> None:
+        def download_progress(track: str, percent: int) -> None:
             event_queue.put({
                 "type": "status",
                 "step": "download",
-                "message": f"下載中  {percent}%",
+                "message": f"B 站{track}下載中  {percent}%",
             })
 
         def stream_ytdlp(cmd: list[str]) -> tuple[int, str]:
@@ -164,6 +166,9 @@ def run_process(
                         continue
                     logger.info("yt-dlp: %s", line)
                     if "[download]" in line and "%" in line:
+                        if is_bilibili and re.search(r"\b100(?:\.0+)?%", line):
+                            emit("download", "yt-dlp 已完成一個檔案，等待其餘影音或合併…")
+                            continue
                         match = re.search(r"([\d.]+)%\s+of\s+([\d.]+\w+)\s+at\s+([\d.]+\w+/s)", line)
                         if match:
                             pct, total, speed = match.group(1), match.group(2), match.group(3)
@@ -244,10 +249,7 @@ def run_process(
             ]
             resolve_result = None
             try:
-                resolve_result = subprocess.run(
-                    resolve_cmd, capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=60,
-                )
+                resolve_result = process_controller.run(resolve_cmd, timeout=60)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 logger.warning("bilibili url resolve failed: %s", exc)
             if resolve_result is not None and resolve_result.returncode == 0:
@@ -303,6 +305,7 @@ def run_process(
                     host_candidates = [None]
 
             start_stage("download")
+            consecutive_timeouts = 0
             for host_index, host in enumerate(host_candidates, start=1):
                 if cancelled():
                     emit_error("已取消")
@@ -323,19 +326,27 @@ def run_process(
                     pieces.append((direct_urls[1], audio_piece))
                 piece_failed = False
                 cdn_rejected = False
-                for raw_url, dest in pieces:
+                for index, (raw_url, dest) in enumerate(pieces, 1):
+                    if abort_if_cancelled():
+                        return
+                    kind = "影像" if index == 1 else "音訊"
+                    label = f"{kind}（{index}/{len(pieces)}）"
                     if os.path.isfile(dest):
-                        emit("download", "找到暫存檔，略過下載")
+                        emit("download", f"{label}已完成，沿用暫存檔")
                         continue
+                    emit("download", f"正在連線取得 B 站{label}…")
                     exit_code, piece_problem = download_direct(
                         with_host(raw_url, host), dest, referer=page_referer,
-                        cancelled=cancelled, progress=download_progress,
+                        cancelled=cancelled,
+                        progress=lambda pct, track=label: download_progress(track, pct),
                     )
-                    if exit_code == -1:
+                    if cancelled() or exit_code == -1:
                         emit_error("已取消")
                         return
                     if exit_code != 0 or not os.path.isfile(dest):
                         piece_failed = True
+                        timed_out = "timeout" in piece_problem or "timed out" in piece_problem
+                        consecutive_timeouts = consecutive_timeouts + 1 if timed_out else 0
                         cdn_rejected = any(
                             token in piece_problem for token in ("403", "567", "timeout", "timed out")
                         )
@@ -344,8 +355,9 @@ def run_process(
                             host, exit_code, piece_problem,
                         )
                         break
+                    consecutive_timeouts = 0
                 if piece_failed:
-                    if cdn_rejected:
+                    if cdn_rejected and consecutive_timeouts < 2:
                         continue
                     break
 
@@ -357,6 +369,8 @@ def run_process(
 
         def download_with_ytdlp() -> bool:
             start_stage("download")
+            if is_bilibili:
+                emit("download", "改用 yt-dlp 下載 B 站影音…")
             # A rejected Bilibili host keeps failing on the same URL. Fail that
             # attempt quickly, then extract again so the next host can be used.
             dl_cmd = [
@@ -673,6 +687,8 @@ def run_process(
                 f"上傳至 R2  {pct}%  ({format_size(uploaded)} / {format_size(total)})",
             )
 
+        if abort_if_cancelled():
+            return
         try:
             r2.upload_file(
                 output_path,
@@ -696,6 +712,8 @@ def run_process(
         emit_result(final_url)
 
     except Exception as exc:
+        if abort_if_cancelled():
+            return
         logger.exception("process error: %s", exc)
         emit_error(f"意外錯誤：{exc}")
 

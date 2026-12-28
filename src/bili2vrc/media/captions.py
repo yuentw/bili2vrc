@@ -9,6 +9,7 @@ import struct
 import subprocess
 
 from bili2vrc import config
+from bili2vrc.services.process_controller import process_controller
 
 logger = logging.getLogger("bili2vrchat")
 
@@ -282,14 +283,7 @@ def download_caption_vtt(
         url,
     ]
     try:
-        subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=90,
-        )
+        process_controller.run(cmd, timeout=90)
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("caption download failed: %s", exc)
         return None
