@@ -595,6 +595,7 @@ export function useBili2Vrc() {
       applyQueueFromEvent(event)
     } else if (event.type === 'status') {
       applyQueueFromEvent(event)
+      if (cancelBtnDisabled.value) return
       const dotClass = event.step === 'done' ? 'done' : 'spin'
       setStatus(dotClass, event.message || '')
       if (retro) statusBarMsg.value = event.message || ''
@@ -707,6 +708,7 @@ export function useBili2Vrc() {
         throw new Error(`HTTP ${response.status}`)
       }
       await parseSseResponse(response, retro)
+      if (activeJobId.value) throw new Error('進度連線提前結束')
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       setStatus('error', retro ? `錯誤：${message}` : `連線中斷：${message}`)
@@ -722,18 +724,31 @@ export function useBili2Vrc() {
   }
 
   async function cancelProcess(retro = false) {
-    if (!activeJobId.value) return
+    const jobId = activeJobId.value
+    if (!jobId || cancelBtnDisabled.value) return
     cancelBtnDisabled.value = true
     setStatus('spin', '正在取消...')
     if (retro) statusBarMsg.value = '正在取消...'
+    const request = new AbortController()
+    const timeout = setTimeout(() => request.abort(), 8000)
     try {
-      await fetch('/api/process/cancel', {
+      const response = await fetch('/api/process/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_id: activeJobId.value }),
+        body: JSON.stringify({ job_id: jobId }),
+        signal: request.signal,
       })
-    } catch {
-      /* ignore cancel errors */
+      const data = await response.json()
+      if (!response.ok || !data.ok) throw new Error(data.error || '伺服器未確認取消')
+    } catch (error) {
+      if (activeJobId.value !== jobId) return
+      cancelBtnDisabled.value = false
+      const reason = request.signal.aborted ? '請求逾時' : error instanceof Error ? error.message : '連線失敗'
+      const message = `取消失敗（${reason}），請重試`
+      setStatus('error', message)
+      if (retro) statusBarMsg.value = message
+    } finally {
+      clearTimeout(timeout)
     }
   }
 

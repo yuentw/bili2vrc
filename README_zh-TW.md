@@ -10,6 +10,15 @@
 瀏覽器 → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat 直連
 ```
 
+## 0.4.0 更新
+
+- **B 站下載進度**分開顯示影像與音訊。影像到達 100% 後，可能還需要下載音訊。CDN 連續兩次逾時會改用 yt-dlp。
+- **下載與轉碼**使用各自獨立的任務暫存目錄。B 站下載會分小塊寫入磁碟，FFmpeg 可一次完成影音合併與轉碼，合併時已套用 faststart 的檔案也會略過重複處理。
+- **取消任務**可在等待 B 站連線、驗證影音或合併檔案時使用。若伺服器沒有確認取消，按鈕會重新開放讓你重試。
+- **上傳前驗證**透過 ffprobe 檢查影音軌，並依播放倍速核對輸出時長。B 站直連下載的檔案若有問題，可改用 yt-dlp 重新下載。驗證仍失敗就會停止上傳。
+
+每個任務結束時，伺服器都會記錄一行 `timings job=`，方便比較下載、處理與上傳各花了多少時間。
+
 ## 功能
 
 - 支援 **Bilibili**、**YouTube** 下載（yt-dlp）
@@ -21,10 +30,10 @@
 - **CRF／CQ** 依輸出編碼調整；另有編碼器品質預設
 - **碼率**：可選「原始」或自訂預設；僅「原始」會在倍速時自動 × 倍速調整碼率
 - 硬體編碼自動偵測（NVENC AV1／H.264、QSV、AMF、VideoToolbox 等），失敗回退軟體（`libsvtav1`／`libx264`）
-- 下載後 **ffprobe 完整性驗證**；**保留原始**＋原速＋未開 HDR→SDR 時僅做 **faststart**（`-c copy`）
+- **保留原始**會直接複製影音串流，讓 MP4 支援漸進播放，無需重新編碼。
 - 上傳至**你的 R2 bucket**；完成後以 **R2 公開網址**預覽（不經本機串流）
 - UI 可選**保存時間**（1 小時／1 天／7 天／30 天／永久），背景自動清理過期檔案
-- Cookie 僅存於**瀏覽器 localStorage**
+- 瀏覽器將 Cookie 存在 **localStorage**，需要時會隨請求傳給伺服器。
 - **貼上**會先讀剪貼簿，是文字網址才獲取格式。剪貼簿若是圖片或空白，這次不會動作，可以再按。只有瀏覽器不讓網頁讀剪貼簿時（常見是區網的 HTTP），才改等你按 Ctrl+V
 - YouTube 可把 CC 字幕燒進畫面，字級跟著影片解析度
 
@@ -308,7 +317,7 @@ docker run --rm -p 5000:5000 \
 ## 使用方式
 
 1. **貼上網址**：貼上 Bilibili 或 YouTube 網址，按獲取格式。「貼上」會先讀剪貼簿。若剪貼簿不是文字（例如圖片），這次不會動作，複製網址後可以再按
-2. **Cookie（若需要）** — 年齡限制／會員影片：匯出 `cookies.txt` 並在 UI 上傳（僅存瀏覽器）。見 [cookies/README.md](cookies/README.md)
+2. **Cookie（若需要）** — 年齡限制或會員影片可匯出 `cookies.txt` 後在網頁匯入。見 [cookies/README.md](cookies/README.md)
 3. **選格式** — 選解析度／編碼／動態範圍（會填入「原始」碼率）。HDR 列會顯示 `HDR`／`HDR10`／`HLG`
 4. **上傳選項**
    - **自訂路徑** — 可選物件 key；空白則隨機 `f_xxxxxx`
@@ -330,7 +339,8 @@ docker run --rm -p 5000:5000 \
 
 | 條件 | 行為 |
 |------|------|
-| **保留原始**、1.0x、未開 HDR→SDR | 僅 **faststart**（`-c copy`） |
+| **保留原始**、1.0x、未開 HDR→SDR 或字幕燒錄 | 複製影音串流並套用 **faststart**（`-c copy`） |
+| 燒錄 YouTube 字幕 | 重編碼並燒入所選字幕，可開啟 KTV 模式預顯下一句 |
 | **AV1** 或 **H.264** | 重編碼為該編碼（有硬體則用硬體） |
 | 播放速度 ≠ 1.0x | 時間伸縮 + 重編碼（無法保留原始；UI 切到 AV1） |
 | 開啟 **HDR → SDR** | Tonemap（`libplacebo`）+ 重編碼（無法保留原始；UI 切到 AV1） |
@@ -388,7 +398,7 @@ docker run --rm -p 5000:5000 \
 
 ## Cookie
 
-受限影片的登入 Cookie 存在**瀏覽器 localStorage**，不在伺服器。匯出步驟見 [cookies/README.md](cookies/README.md)。
+登入 Cookie 存在**瀏覽器 localStorage**。伺服器會為 yt-dlp 建立 Cookie 暫存檔，並在請求或任務結束、取消時清除。匯出步驟見 [cookies/README.md](cookies/README.md)。
 
 ---
 
@@ -402,7 +412,8 @@ docker run --rm -p 5000:5000 \
 | `src/bili2vrc/api/` | REST + SSE 路由（`/api/*`） |
 | `src/bili2vrc/services/` | 獲取格式、下載／上傳流程、任務控制 |
 | `src/bili2vrc/media/` | ffmpeg 轉碼、MP4 驗證／faststart |
-| `src/bili2vrc/download/` | yt-dlp、Cookie、aria2c |
+| `src/bili2vrc/download/` | B 站 HTTP 分段下載、yt-dlp、Cookie |
+| `tests/` | 下載、取消、編碼與字幕的回歸測試 |
 | `src/bili2vrc/storage/r2.py` | R2 上傳、公開網址、過期清理 |
 | `src/bili2vrc/encoding/hwaccel.py` | 硬體編碼器偵測與 ffmpeg 參數 |
 | `frontend/` | Nuxt 4 SPA（`bun run generate` 或 `bun run dev`） |

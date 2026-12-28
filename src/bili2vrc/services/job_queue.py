@@ -5,7 +5,7 @@ import logging
 import queue
 import secrets
 import threading
-import time
+from pathlib import Path
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -153,6 +153,11 @@ class JobQueue:
             job.cancel_event.set()
             del self._jobs_by_id[job_id]
 
+        if job.cookie_path:
+            try:
+                Path(job.cookie_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("queued cookie cleanup failed: job_id=%s", job_id)
         job.event_queue.put({"type": "error", "message": "已取消"})
         job.event_queue.put(None)
         logger.info("queued job cancelled: job_id=%s", job_id)
@@ -183,16 +188,11 @@ class JobQueue:
                     self._cond.wait()
                 job = self._waiting.popleft()
 
-            if job.cancel_event.is_set():
-                with self._lock:
-                    self._jobs_by_id.pop(job.job_id, None)
-                continue
-
-            with self._lock:
+                # A cancel must see either a queued job or its live controller.
                 self._active_job_id = job.job_id
+                cancel_event = process_controller.begin(job.job_id, job.cancel_event)
 
             self._emit_queued_status(job, starting=True)
-            cancel_event = process_controller.begin(job.job_id)
             worker = threading.Thread(
                 target=run_process,
                 args=(
@@ -238,6 +238,8 @@ class JobQueue:
                     self._emit_queued_status(job)
 
     def _emit_queued_status(self, job: QueuedJob, *, starting: bool = False) -> None:
+        if job.cancel_event.is_set():
+            return
         status = self.queue_status()
         position = self.position(job.job_id)
         total = status["total_count"]

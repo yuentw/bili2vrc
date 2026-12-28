@@ -10,6 +10,15 @@ Downloads Bilibili or YouTube videos, then uploads them to your own Cloudflare R
 Browser → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat direct URL
 ```
 
+## What's new in 0.4.0
+
+- **Bilibili progress** shows video and audio separately. When video reaches 100%, the audio download may still be pending. After two consecutive CDN timeouts the app switches to yt-dlp.
+- **Downloads and encoding** use a separate temporary directory per job. Bilibili downloads stream small blocks to disk. FFmpeg can merge and encode separate tracks in one pass, and files already prepared for progressive playback skip a second faststart pass.
+- **Cancellation** works while waiting for a Bilibili connection, probing media or merging tracks. If the server doesn't confirm cancellation, the button becomes available again.
+- **Output checks** use ffprobe to inspect the tracks and compare the final duration with the requested playback speed. A failed direct download can retry through yt-dlp. Files that still fail validation are never uploaded.
+
+The server logs a `timings job=` line for each finished job. Use it to compare time spent downloading, processing and uploading.
+
 ## Features
 
 - Download from **Bilibili** and **YouTube** (yt-dlp)
@@ -21,10 +30,10 @@ Browser → FastAPI (yt-dlp / ffmpeg) → R2 (S3 API) → VRChat direct URL
 - **CRF / CQ** slider per output codec; quality presets for encoder tuning
 - **Bitrate**: “original” or custom presets; only “original” auto-scales bitrate with speed
 - Auto hardware encode (NVENC AV1/H.264, QSV, AMF, VideoToolbox, …) with software fallback (`libsvtav1` / `libx264`)
-- Post-download **ffprobe integrity check**; **Keep original** at 1.0x without HDR→SDR uses **faststart** only (`-c copy`)
+- **Keep original** copies the streams without re-encoding and prepares the MP4 for progressive playback.
 - Upload to **your R2 bucket**; result preview uses the **R2 public URL** (not local streaming)
 - **TTL** in the UI (1 h / 1 d / 7 d / 30 d / forever) with background expiry cleanup
-- Cookies stored in **browser localStorage** only
+- The browser saves cookies in **localStorage** and sends them to the server for requests that need them.
 - **Paste** reads the clipboard first and fetches formats only when it is a text URL. An image or an empty clipboard does nothing, and you can click again. Ctrl+V is used only when the browser will not let the page read the clipboard (typical for HTTP on a LAN)
 - YouTube CC can be burned into the picture. Font size follows the video resolution
 
@@ -308,7 +317,7 @@ Deep link format: `http://localhost:5000/?url=<encoded video URL>`
 ## Usage
 
 1. **Paste URL**: paste a Bilibili or YouTube link, then click Fetch formats. Paste reads the clipboard first. If the clipboard is not text (for example an image), nothing happens; copy the URL and click again
-2. **Cookies (if needed)** — age-restricted / member videos: export `cookies.txt` and upload in the UI (stored in browser only). See [cookies/README.md](cookies/README.md)
+2. **Cookies (if needed)** — export `cookies.txt` and import it in the UI for restricted videos. See [cookies/README.md](cookies/README.md)
 3. **Pick a format** — choose resolution / codec / dynamic range (fills “original” bitrate). HDR rows show `HDR` / `HDR10` / `HLG`
 4. **Upload options**
    - **Custom path** — optional object key; empty = random `f_xxxxxx`
@@ -330,7 +339,8 @@ Deep link format: `http://localhost:5000/?url=<encoded video URL>`
 
 | Condition | Behavior |
 |-----------|----------|
-| **Keep original**, 1.0x, HDR→SDR off | **faststart** only (`-c copy`) |
+| **Keep original**, 1.0x, HDR→SDR and subtitles off | Stream copy with **faststart** (`-c copy`) |
+| YouTube subtitle burn-in | Re-encode with the selected captions, optionally showing the next line in KTV mode |
 | **AV1** or **H.264** | Re-encode to that codec (HW when available) |
 | Playback speed ≠ 1.0x | Time stretch + re-encode (cannot keep original; UI switches to AV1) |
 | **HDR → SDR** on | Tonemap (`libplacebo`) + re-encode (cannot keep original; UI switches to AV1) |
@@ -388,7 +398,7 @@ A **background thread** in this app scans the bucket every `R2_CLEANUP_INTERVAL`
 
 ## Cookies
 
-Login cookies for restricted videos are stored in **browser localStorage**, not on the server. Export steps: [cookies/README.md](cookies/README.md).
+The browser stores login cookies in **localStorage**. The server creates a temporary cookie file for yt-dlp and removes it when the request or job finishes or is cancelled. See [cookie export instructions](cookies/README.md).
 
 ---
 
@@ -402,7 +412,8 @@ Login cookies for restricted videos are stored in **browser localStorage**, not 
 | `src/bili2vrc/api/` | REST + SSE routes (`/api/*`) |
 | `src/bili2vrc/services/` | Format fetch, download/upload pipeline, job control |
 | `src/bili2vrc/media/` | ffmpeg transcode, MP4 verify / faststart |
-| `src/bili2vrc/download/` | yt-dlp helpers, cookies, aria2c |
+| `src/bili2vrc/download/` | Bilibili HTTP range downloads, yt-dlp helpers and cookies |
+| `tests/` | Regression tests for downloads, cancellation, encoding and subtitles |
 | `src/bili2vrc/storage/r2.py` | R2 upload, public URL, expiry cleanup |
 | `src/bili2vrc/encoding/hwaccel.py` | Hardware encoder detection and ffmpeg args |
 | `frontend/` | Nuxt 4 SPA (`bun run generate` or `bun run dev`) |
