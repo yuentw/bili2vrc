@@ -344,10 +344,16 @@ def write_youtube_style_ass(
     )
     lines = [header]
     for index, (start, end, text) in enumerate(cues):
-        if ktv and index + 1 < len(cues):
-            next_start, _next_end, next_text = cues[index + 1]
-            shown_until = next_start if next_start > start else end
-            shown_text = f"{text}\n{next_text}" if next_text else text
+        if ktv:
+            upcoming = cues[index + 1][2] if index + 1 < len(cues) else ""
+            if index % 2 == 0:
+                shown_text = f"{text}\n{upcoming}" if upcoming else text
+            else:
+                shown_text = f"{upcoming}\n{text}" if upcoming else text
+            if index + 1 < len(cues) and cues[index + 1][0] > start:
+                shown_until = cues[index + 1][0]
+            else:
+                shown_until = end
         else:
             shown_until = end
             shown_text = text
